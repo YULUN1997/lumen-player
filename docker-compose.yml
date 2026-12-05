@@ -1,0 +1,16 @@
+# 示例：Lumen 与 Emby 同机部署。把 EMBY_UPSTREAM 改成你的 Emby 地址即可。
+# 启动：docker compose up -d --build   然后访问 http://服务器IP:8080
+services:
+  lumen:
+    build: .
+    ports:
+      - "8080:80"
+    environment:
+      # Emby 服务器地址（容器内可访问的地址），例如 http://192.168.1.10:8096
+      EMBY_UPSTREAM: http://host.docker.internal:8096
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # 让登录页自动填入当前站点地址
+      - ./deploy/config.same-origin.js:/usr/share/nginx/html/config.js:ro
+    restart: unless-stopped

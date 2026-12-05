@@ -1,0 +1,39 @@
+# Lumen：托管前端，并把 /emby/ 反向代理到 Emby 服务器（同域名访问，免去跨域和 HTTPS 混合内容问题）
+server {
+    listen 80;
+    server_name _;
+    root /usr/share/nginx/html;
+
+    # 前端静态资源
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+    location /assets/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+    }
+    location = /sw.js {
+        add_header Cache-Control "no-cache";
+    }
+    location = /config.js {
+        add_header Cache-Control "no-cache";
+    }
+
+    # Emby 反向代理
+    location /emby/ {
+        proxy_pass ${EMBY_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        # 视频流：关闭缓冲、放宽超时
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        client_max_body_size 50m;
+    }
+}

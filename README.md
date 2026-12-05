@@ -1,0 +1,116 @@
+# Lumen：Emby 网页播放器
+
+一个适用于 Emby 服务器的网页播放器（PWA），针对 iPhone、iPad、Mac 做了适配。可以添加到主屏幕或程序坞，像 App 一样全屏使用。
+
+> Lumen 是独立的第三方客户端，通过 Emby 的公开 REST API 工作，与 Emby 官方没有关联。“Emby”是其所有者的商标。
+
+## 功能
+
+**浏览**
+- 首页：精选大图、继续观看、接下来要看的剧集、各媒体库最新内容
+- 媒体库：网格展示、无限滚动、排序（名称 / 添加日期 / 上映日期 / 评分 / 时长 / 随机）、筛选（未看 / 已看 / 收藏）；返回时恢复列表和滚动位置
+- 详情页：背景图、Logo、评分、分辨率 / HDR / 编码标签、简介、演职人员、相似推荐；剧集按季切换并列出每集；合集与文件夹浏览
+- 标记已看 / 收藏、搜索（影视和人物）、人物作品页、收藏页
+
+**播放**
+- **MKV 播放**：根据设备真实解码能力生成 DeviceProfile。Emby 会尽量只换封装（MKV→HLS，视频原样复制、画质无损）；DTS / TrueHD 这类浏览器不支持的音轨只转码音频
+- Safari / iOS 用原生 HLS，可硬解 HEVC，支持 AC3/EAC3（杜比）直通；其他浏览器按需加载 hls.js
+- **自动降级重试**：播放失败时，依次关闭 HEVC 直通、改为强制转码，自动重试
+- **字幕**
+  - ASS/SSA 特效字幕在前端渲染（移动、淡入淡出、颜色等），中文使用系统字体，不需要额外字体文件
+  - SRT/VTT 在前端绘制，字号和背景可调
+  - PGS 等图形字幕自动交给服务器烧录
+- 切换音轨、字幕、版本、画质（码率）和播放速度
+- 续播（服务器记录进度）、跳过片头（Emby 片头标记）、片尾自动弹出下一集倒计时
+- 进度条缩略图（Emby BIF）、章节标记、“几点结束”提示
+- 播放进度上报（开始 / 每 10 秒 / 暂停 / 停止），退出时通知服务器停止转码
+- 全屏、画中画、AirPlay、锁屏和控制中心控制（Media Session）
+- 键盘快捷键（Mac）：空格 / K 播放暂停，← → 快退快进，↑ ↓ 音量，F 全屏，M 静音，C 字幕，N 下一集，I 播放信息，Esc 返回
+- 触屏手势：单击显示或隐藏控件，双击左侧 / 右侧快退 / 快进
+
+**界面与适配**
+- iPhone 用底部标签栏，iPad 竖屏也用标签栏，iPad 横屏和 Mac 用侧边栏；适配刘海和安全区，横屏手机使用紧凑的播放控件
+- 中文 / English 界面，设置页列出本设备的解码能力
+- PWA：离线缓存应用外壳；首屏 JS 约 80 KB（gzip），播放器按需加载，iOS 上不会下载 hls.js
+
+## 快速开始（开发）
+
+```bash
+npm install
+npm run dev        # http://localhost:5173
+```
+
+不连真实服务器也能开发和测试：仓库自带一个模拟 Emby 服务器（需要 ffmpeg 生成测试视频）。
+
+```bash
+./mock/generate.sh  # 生成测试媒体（MKV/HEVC/多音轨/ASS 字幕/剧集/BIF 缩略图）
+npm run mock        # http://localhost:8096，账号 demo / demo
+```
+
+## 构建
+
+```bash
+npm run build      # 输出到 dist/，纯静态文件，可放在任意子路径下
+```
+
+## 部署
+
+### 方式一：Docker + 反向代理（推荐）
+
+由同一个 nginx 托管本应用，并把 `/emby/` 转发给 Emby。浏览器只访问一个域名，没有跨域和 HTTPS 混合内容问题。
+
+```bash
+# 修改 docker-compose.yml 中的 EMBY_UPSTREAM 为你的 Emby 地址
+docker compose up -d --build
+```
+
+然后访问 `http://服务器IP:8080`，登录页会自动填入当前地址。外网使用时，在前面加一层 HTTPS（Caddy、nginx、群晖反向代理等都可以）。
+
+### 方式二：静态托管
+
+把 `dist/` 放到任意静态服务器（nginx、Caddy、群晖 Web Station、Cloudflare Pages 等），登录时填写 Emby 地址。需要注意：
+
+- **HTTPS 页面不能访问 HTTP 的 Emby**：浏览器会拦截这种混合内容请求。所以要么给 Emby 配上 HTTPS，要么用 HTTP 打开本应用（局域网可行）。
+- Emby 默认允许跨域访问，一般不需要额外配置。
+
+### 部署配置
+
+修改 `dist/config.js` 后无需重新构建：
+
+```js
+window.LUMEN_CONFIG = {
+  defaultServer: '',            // '' 由用户输入；'same-origin' 用当前站点地址；或固定为 'https://media.example.com'
+};
+```
+
+## 在 iPad / iPhone / Mac 上安装
+
+- **iPad / iPhone**：用 Safari 打开，点“分享”，选“添加到主屏幕”
+- **Mac**：Safari 选“文件 → 添加到程序坞”，或点 Chrome 地址栏里的安装图标
+
+## 平台说明
+
+| | iPhone | iPad | Mac Safari | Mac Chrome |
+|---|---|---|---|---|
+| HEVC 直通 | ✅ | ✅ | ✅ | 服务器转码为 H.264 |
+| AC3 / EAC3 直通 | ✅ | ✅ | ✅ | 服务器转码为 AAC |
+| DTS / TrueHD | 只转码音频 | 只转码音频 | 只转码音频 | 只转码音频 |
+| ASS 特效字幕 | ✅（原生全屏时降级为纯文本） | ✅ | ✅ | ✅ |
+| 全屏 | 系统播放器全屏 | 页面全屏 | 页面全屏 | 页面全屏 |
+
+- iPhone 不支持网页元素全屏。点全屏会进入系统播放器，这时字幕用系统样式显示纯文本。在“添加到主屏幕”的独立模式下横屏播放，本身就接近全屏，ASS 特效完整显示。
+- 视频编码（HEVC/H.264）能否直通由浏览器决定；不能直通时由 Emby 转码，会占用服务器 CPU/GPU（Emby 的硬件转码需要 Premiere）。
+
+## 项目结构
+
+```
+src/
+  api/          Emby API 客户端与类型
+  player/       播放器：DeviceProfile、串流引擎、字幕、BIF、控件
+  pages/        登录、首页、媒体库、详情、搜索、收藏、设置
+  components/   卡片、布局、弹出面板、图标
+  lib/          存储、国际化、平台检测、格式化
+public/         PWA 清单、Service Worker、图标、config.js
+deploy/         nginx 配置模板
+mock/           模拟 Emby 服务器（仅开发测试）
+```
