@@ -157,3 +157,6 @@ FFMPEG_DIR=~/build/ffmpeg ./wasm/build.sh
 
 **许可**：转码器包含 FFmpeg 代码，FFmpeg 以 LGPL 2.1 或更高版本授权（本构建未启用任何 GPL 组件）。FFmpeg 源码见 https://ffmpeg.org ，编译配置见 `wasm/configure-ffmpeg.sh`，可以按上面的步骤用修改过的 FFmpeg 重新编译并替换 `audiotc.wasm`。
 
+## 许可证
+
+MIT（见 LICENSE）。`src/player/audio/audiotc.wasm` 包含 FFmpeg 代码，按 LGPL 2.1 或更高版本授权。
