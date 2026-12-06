@@ -6,7 +6,7 @@ import { Icon } from '../components/Icon';
 import { useApp, useClient } from '../lib/context';
 import { episodeCode, formatBitrate, formatClock, formatEndsAt, resolutionLabel, secondsToTicks, streamLabel, ticksToSeconds } from '../lib/format';
 import { t } from '../lib/i18n';
-import { canElementFullscreen, enterFullscreen, exitFullscreen, fullscreenElement, isIOS, isTouch } from '../lib/platform';
+import { canElementFullscreen, enterFullscreen, exitFullscreen, fullscreenElement, isIOS, isTouch, isWebKit } from '../lib/platform';
 import { trackDesc } from '../pages/Item';
 import { parseBif, releaseBif, type BifIndex } from './bif';
 import { buildDeviceProfile, detectCapabilities } from './deviceProfile';
@@ -38,6 +38,17 @@ type VideoEl = HTMLVideoElement & {
   webkitSupportsPresentationMode?: (m: string) => boolean;
   webkitShowPlaybackTargetPicker?: () => void;
 };
+
+/** 浏览器能否解码这条音轨（本地转封装时只支持 AAC / AC3 / EAC3） */
+function audioDecodable(codec: string | undefined, remux: boolean): boolean {
+  const c = (codec || '').toLowerCase();
+  const caps = detectCapabilities();
+  if (/dts|truehd|mlp/.test(c)) return false;
+  if (c === 'eac3') return remux ? caps.eac3Mse : caps.eac3;
+  if (c === 'ac3') return remux ? caps.ac3Mse : caps.ac3;
+  if (c === 'aac') return true;
+  return !remux;
+}
 
 export default function PlayerRoute() {
   const { id = '' } = useParams();
@@ -246,7 +257,16 @@ function Player({ itemId }: { itemId: string }) {
             setAudioIdx(ra.playing);
           }
           if (ra.skippedCodec) {
-            toast(ra.playing !== undefined ? t('audioSwitched', ra.skippedCodec, ra.playingCodec || '') : t('audioUnsupported', ra.skippedCodec));
+            const noBrowser = /DTS|TRUEHD|MLP/i.test(ra.skippedCodec);
+            toast(
+              ra.playing !== undefined
+                ? t(noBrowser ? 'audioSwitchedNoBrowser' : 'audioSwitched', ra.skippedCodec, ra.playingCodec || '')
+                : noBrowser
+                  ? t('audioNoBrowser', ra.skippedCodec)
+                  : isWebKit
+                    ? t('audioUnsupportedHere', ra.skippedCodec)
+                    : t('audioUnsupported', ra.skippedCodec),
+            );
           }
         }
 
@@ -1045,7 +1065,15 @@ function Player({ itemId }: { itemId: string }) {
       )}
 
       <Sheet open={sheet === 'audio'} title={t('audio')} onClose={() => setSheet(null)} className="player-sheet">
-        <OptionList options={audioStreams.map((s) => ({ value: s.Index, label: streamLabel(s), desc: trackDesc(s) }))} value={audioIdx ?? -1} onChange={changeAudio} />
+        <OptionList
+          options={audioStreams.map((s) => ({
+            value: s.Index,
+            label: streamLabel(s),
+            desc: [trackDesc(s), audioDecodable(s.Codec, !!plan?.remux) ? '' : t('audioCannotDecode')].filter(Boolean).join(' · '),
+          }))}
+          value={audioIdx ?? -1}
+          onChange={changeAudio}
+        />
       </Sheet>
       <Sheet open={sheet === 'sub'} title={t('subtitles')} onClose={() => setSheet(null)} className="player-sheet">
         <OptionList

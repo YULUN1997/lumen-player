@@ -34,17 +34,17 @@ export function remuxPlan(client: EmbyClient, itemId: string, info: PlaybackInfo
   const ms = info.MediaSources.find((m) => m.Id === preferredSourceId) || info.MediaSources[0];
   if (!ms || !isMatroska(ms.Container) || ms.Protocol === 'Http' || ms.IsRemote) return null;
   // 依次尝试，直到找到支持 Range（分段读取）的地址：
-  // 1. 不带播放会话参数的静态文件（带会话参数时，部分 Emby 版本会按“串流会话”输出，不支持 Range）
-  // 2. 带会话参数的静态文件  3. 无扩展名的静态文件  4. 原始文件  5. 下载接口（需要下载权限）
+  // 1. 无扩展名的静态文件（实测部分 Emby 只有这个地址支持 Range）  2. 不带会话参数的 stream.mkv
+  // 3. 带会话参数的 stream.mkv  4. 原始文件  5. 下载接口（需要下载权限）
   const key = client.accessToken;
   const urls = [
+    client.url(`/Videos/${itemId}/stream`, { Static: true, MediaSourceId: ms.Id, api_key: key }),
     client.url(`/Videos/${itemId}/stream.mkv`, { Static: true, MediaSourceId: ms.Id, api_key: key }),
     client.url(`/Videos/${itemId}/stream.mkv`, { Static: true, MediaSourceId: ms.Id, PlaySessionId: info.PlaySessionId, DeviceId: client.deviceId, api_key: key }),
-    client.url(`/Videos/${itemId}/stream`, { Static: true, MediaSourceId: ms.Id, api_key: key }),
     client.url(`/Items/${itemId}/File`, { api_key: key }),
     client.url(`/Items/${itemId}/Download`, { MediaSourceId: ms.Id, api_key: key }),
   ];
-  return { url: urls[1], isHls: false, method: 'DirectPlay', mediaSource: ms, playSessionId: info.PlaySessionId, remux: true, remuxUrls: urls };
+  return { url: urls[0], isHls: false, method: 'DirectPlay', mediaSource: ms, playSessionId: info.PlaySessionId, remux: true, remuxUrls: urls };
 }
 
 /**

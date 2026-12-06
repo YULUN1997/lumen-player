@@ -164,7 +164,13 @@ function sendFile(req, res, file, type) {
     const start = Number(a);
     const end = Math.min(size - 1, b ? Number(b) : size - 1);
     res.writeHead(206, { 'Content-Type': type, 'Content-Range': `bytes ${start}-${end}/${size}`, 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1 });
-    fs.createReadStream(file, { start, end }).pipe(res);
+    const rs = fs.createReadStream(file, { start, end, highWaterMark: 64 * 1024 });
+    const bps = Number(process.env.MOCK_BPS || 0); // 测试用：限速（字节/秒）
+    if (bps) {
+      rs.on('data', (c) => { if (!res.write(c)) rs.pause(); rs.pause(); setTimeout(() => rs.resume(), (c.length / bps) * 1000); });
+      rs.on('end', () => res.end());
+      res.on('close', () => rs.destroy());
+    } else rs.pipe(res);
   } else {
     res.writeHead(200, { 'Content-Type': type, 'Content-Length': size, 'Accept-Ranges': 'bytes' });
     fs.createReadStream(file).pipe(res);
@@ -242,7 +248,7 @@ const server = http.createServer(async (req, res) => {
     if (d.SupportsDirectPlay) return send(res, 200, { MediaSources: [d], PlaySessionId: `ps-${Date.now()}` });
     return send(res, 200, { MediaSources: [d.ms], PlaySessionId: d.psid });
   }
-  if ((m = p.match(/^\/Videos\/([^/]+)\/stream\.mkv$/i)) && items[m[1]]?.file) {
+  if ((m = p.match(/^\/Videos\/([^/]+)\/stream(?:\.mkv)?$/i)) && items[m[1]]?.file) {
     events.push({ type: 'rawRange', id: m[1], range: req.headers.range || '' });
     // 测试用：MOCK_RAW=stall 模拟卡住，MOCK_RAW=norange 模拟不支持 Range
     if (process.env.MOCK_RAW === 'stall') return;

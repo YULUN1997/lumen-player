@@ -2,7 +2,7 @@
 // 不需要转码，也不需要服务器转封装。视频/音频数据原样保留（无损）。
 
 import { ClusterReader, parseCues, parseHeader, readElementHeader, type CuePoint, type MkvFrame, type MkvInfo, type MkvTrack } from './matroska';
-import { netStats, openSource, type ByteSource } from './source';
+import { netStats, openSource, type ByteSource, type ByteStream } from './source';
 import { UnsupportedCodecError, initSegment, makeTrack, mediaSegment, type Mp4Sample, type Mp4Track } from './mp4';
 
 type MSClass = typeof MediaSource;
@@ -11,7 +11,17 @@ export function getMediaSourceClass(): MSClass | null {
   return w.ManagedMediaSource || w.MediaSource || null;
 }
 
-const CHUNK = 6 * 1024 * 1024;
+const CHUNK = 1024 * 1024;
+
+function concatBytes(parts: Uint8Array[], n: number) {
+  const out = new Uint8Array(n);
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
+}
 /** 预读的数据量上限（字节）：Safari 的 SourceBuffer 大约只有几百 MB */
 const AHEAD_BYTES = 160 * 1024 * 1024;
 const BEHIND = 20; // 秒：保留已播放部分
@@ -331,6 +341,9 @@ export class MkvRemuxer {
   private eos = false;
   private info!: MkvInfo;
   private src!: ByteSource;
+  private stream: ByteStream | null = null;
+  private retries = 0;
+  private speed = { t: 0, bytes: 0, mbps: 0 };
   /** 因为不能分段读取而放弃的续播位置（秒） */
   restartedFromZero = 0;
   /** MediaSource 的挂载方式（诊断用） */
@@ -532,8 +545,16 @@ export class MkvRemuxer {
       }
     };
     const v = this.video;
+    const now = performance.now();
+    if (this.speed.t && now - this.speed.t > 500) {
+      const inst = ((netStats.bytes - this.speed.bytes) * 8) / ((now - this.speed.t) / 1000) / 1e6;
+      this.speed.mbps = this.speed.mbps ? this.speed.mbps * 0.6 + inst * 0.4 : inst;
+    }
+    if (!this.speed.t || now - this.speed.t > 500) this.speed = { t: now, bytes: netStats.bytes, mbps: this.speed.mbps };
+    const ahead = this.buffered(v.currentTime) - v.currentTime;
     return [
       this.stage,
+      `下载速度 ${this.speed.mbps.toFixed(1)} Mbps · 已缓冲 ${Math.max(0, ahead).toFixed(1)}s/${Math.round(this.ahead)}s`,
       this.attachMode,
       this.probe?.sourceNote,
       `已下载 ${(netStats.bytes / 1048576).toFixed(1)}MB/${netStats.requests}次 HTTP${netStats.lastStatus}`,
@@ -577,6 +598,9 @@ export class MkvRemuxer {
 
   private startAt(t: number) {
     this.gen++;
+    this.stream?.close();
+    this.stream = null;
+    this.retries = 0;
     this.abort?.abort();
     this.abort = null;
     this.pumping = false;
@@ -639,23 +663,47 @@ export class MkvRemuxer {
           await this.finish(gen);
           break;
         }
-        const end = Math.min(this.size, this.filePos + CHUNK);
-        this.abort = new AbortController();
-        let data: Uint8Array;
+        if (!this.stream) this.stream = this.src.openStream(this.filePos);
+        // 攒够约 1 MB（或流结束）再交给解析器，减少大帧被反复拼接
+        const parts: Uint8Array[] = [];
+        let n = 0;
+        let ended = false;
         try {
-          data = await this.src.read(this.filePos, end, this.src.seekable ? this.abort.signal : undefined);
+          while (n < CHUNK) {
+            const c = await this.stream.read();
+            if (gen !== this.gen || this.destroyed) return;
+            if (!c) {
+              ended = true;
+              break;
+            }
+            parts.push(c);
+            n += c.length;
+          }
         } catch (e) {
           if (gen !== this.gen || this.destroyed) return;
-          throw e;
+          // 网络中断：保留已收到的数据，稍后从当前位置重新连接
+          this.stream?.close();
+          this.stream = null;
+          if (++this.retries > 4) throw e;
+          this.opts.log?.('stream retry', this.retries, e);
+          if (!n) {
+            await new Promise((r) => setTimeout(r, 800 * this.retries));
+            if (gen !== this.gen || this.destroyed) return;
+            continue;
+          }
         }
-        if (gen !== this.gen || this.destroyed) return;
-        if (!data.length) {
-          this.filePos = this.size;
-          continue;
+        if (n) {
+          this.retries = 0;
+          const data = parts.length === 1 ? parts[0] : concatBytes(parts, n);
+          this.filePos += data.length;
+          this.feed(this.reader!.push(data));
+          this.trimBehind(t);
         }
-        this.filePos += data.length;
-        this.feed(this.reader!.push(data));
-        this.trimBehind(t);
+        if (ended) {
+          this.stream?.close();
+          this.stream = null;
+          if (this.filePos < this.size && n === 0) this.filePos = this.size;
+        }
       }
     } catch (e) {
       if (gen === this.gen && !this.destroyed) this.fail(e instanceof Error ? e : new RemuxError('Pump'));
@@ -726,6 +774,8 @@ export class MkvRemuxer {
     this.destroyed = true;
     this.gen++;
     clearInterval(this.gapTimer);
+    this.stream?.close();
+    this.stream = null;
     this.abort?.abort();
     for (const [type, fn] of this.listeners) this.video.removeEventListener(type, fn);
     this.listeners = [];

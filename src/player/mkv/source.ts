@@ -79,12 +79,21 @@ export async function fetchRange(url: string, start: number, end: number, signal
   }
 }
 
+/** 从某个位置开始持续读取的流 */
+export interface ByteStream {
+  /** 下一块数据；null 表示读完 */
+  read(): Promise<Uint8Array | null>;
+  close(): void;
+}
+
 export interface ByteSource {
   readonly mode: 'range' | 'linear';
   readonly url: string;
   /** 能否高效地随机读取（决定是否读取 Cues、跳转是否快速） */
   readonly seekable: boolean;
   read(start: number, end: number, signal?: AbortSignal): Promise<Uint8Array>;
+  /** 从 start 开始持续读取（一个连接边下边处理，没有逐块请求的空档） */
+  openStream(start: number): ByteStream;
   close(): void;
 }
 
@@ -94,6 +103,53 @@ class RangeSource implements ByteSource {
   constructor(readonly url: string) {}
   async read(start: number, end: number, signal?: AbortSignal) {
     return (await fetchRange(this.url, start, end, signal)).data;
+  }
+  openStream(start: number): ByteStream {
+    const ctrl = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let closed = false;
+    const url = this.url;
+    const withStall = async <T>(p: Promise<T>): Promise<T> => {
+      let timer = 0;
+      try {
+        return await Promise.race([
+          p,
+          new Promise<never>((_, reject) => {
+            timer = window.setTimeout(() => {
+              ctrl.abort();
+              reject(new SourceError('NetworkStalled', '读取文件超时'));
+            }, STALL_MS);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    return {
+      async read() {
+        if (closed) return null;
+        if (!reader) {
+          netStats.requests++;
+          const res = await withStall(fetch(url, { headers: { Range: `bytes=${start}-` }, signal: ctrl.signal }));
+          netStats.lastStatus = res.status;
+          if (!res.ok || !res.body) throw new SourceError('HTTP', `HTTP ${res.status}`);
+          if (res.status === 200 && start > 0) {
+            ctrl.abort();
+            throw new SourceError('NoRange', '服务器不支持按范围读取文件');
+          }
+          reader = res.body.getReader();
+        }
+        const { done, value } = await withStall(reader.read());
+        if (done || !value) return null;
+        netStats.bytes += value.length;
+        return value;
+      },
+      close() {
+        closed = true;
+        reader?.cancel().catch(() => undefined);
+        ctrl.abort();
+      },
+    };
   }
   close() {}
 }
@@ -213,6 +269,23 @@ class LinearSource implements ByteSource {
       }
     }
     return got === out.length ? out : out.subarray(0, got);
+  }
+
+  openStream(start: number): ByteStream {
+    let pos = start;
+    let closed = false;
+    return {
+      read: async () => {
+        if (closed) return null;
+        const d = await this.read(pos, pos + 1024 * 1024);
+        if (!d.length) return null;
+        pos += d.length;
+        return d;
+      },
+      close: () => {
+        closed = true;
+      },
+    };
   }
 
   close() {
