@@ -144,8 +144,12 @@ export class StreamAttachment {
   remuxAudio: RemuxAudioResult | null = null;
   /** 服务器不支持分段读取、只能从头播放时，原本要续播的位置（秒） */
   remuxRestartedFrom = 0;
-  /** PGS 字幕接收者（本地转封装时从 MKV 里读出字幕） */
-  pgsSink: { push(pts: number, data: Uint8Array, duration?: number): void; resetDecoder(): void } | null = null;
+  /** 内嵌字幕（本地转封装时从 MKV 里读出所有字幕轨，在网页里显示） */
+  embeddedSubs: import('./mkv/subs').EmbeddedSubtitles | null = null;
+  /** 补读当前时刻正在显示的字幕（刚选中字幕时） */
+  loadSubtitleAt(t: number) {
+    void this.remuxer?.loadSubtitleAt(t);
+  }
   /** 正在挂载（尝试多种方式时 <video> 可能短暂报错，播放器应忽略） */
   attaching = false;
   private remuxStage = '';
@@ -199,13 +203,13 @@ export class StreamAttachment {
       }
       this.remuxStage = `probe ok: ${probe.videoCodec}`;
       if (this.destroyed) return;
+      const subs = new m.EmbeddedSubtitles(probe.info.tracks, () => v.currentTime);
+      this.embeddedSubs = subs;
       const r = new m.MkvRemuxer(v, {
         size: plan.mediaSource.Size || probe.size,
         audioOrder,
         bitrate: plan.mediaSource.Bitrate,
-        subtitleOrder: this.pgsSink ? plan.subtitleOrder : undefined,
-        onSubtitle: (pts, data, dur) => this.pgsSink?.push(pts, data, dur),
-        onSubtitleReset: () => this.pgsSink?.resetDecoder(),
+        subtitles: subs,
         onFatal: (e) => this.onFatal(`Remux:${e.message}`),
         log: (...a) => console.warn('[remux]', ...a),
       });

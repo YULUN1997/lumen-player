@@ -1,7 +1,9 @@
 // 在浏览器里把 MKV 转成分片 MP4 交给 MSE 播放：服务器只负责按字节范围发送原始文件，
 // 不需要转码，也不需要服务器转封装。视频/音频数据原样保留（无损）。
 
-import { ClusterReader, parseCues, parseHeader, readElementHeader, type CuePoint, type MkvFrame, type MkvInfo, type MkvTrack } from './matroska';
+import { ClusterReader, parseCues, parseHeader, parseLoneBlock, parseTrackCues, readElementHeader, type CuePoint, type MkvFrame, type MkvInfo, type MkvTrack, type TrackCue } from './matroska';
+import type { EmbeddedSubtitles } from './subs';
+export { EmbeddedSubtitles } from './subs';
 import { netStats, openSource, type ByteSource, type ByteStream } from './source';
 import { UnsupportedCodecError, initSegment, makeTrack, mediaSegment, type Mp4Sample, type Mp4Track } from './mp4';
 import type { AudioSink } from '../audio/tcpacker';
@@ -41,12 +43,8 @@ export interface RemuxOptions {
   size?: number;
   /** Emby 的音频流序号（= MKV 轨道顺序） */
   audioOrder?: number;
-  /** 要同时读出的 PGS 字幕轨（Emby 流序号 = MKV 轨道顺序） */
-  subtitleOrder?: number;
-  /** 字幕块回调 */
-  onSubtitle?: (pts: number, data: Uint8Array, duration?: number) => void;
-  /** 重新定位读取位置时（字幕解码状态需要重置） */
-  onSubtitleReset?: () => void;
+  /** 内嵌字幕收集器：所有字幕轨都随音视频一起读出 */
+  subtitles?: EmbeddedSubtitles;
   /** 码率（bit/s），用于决定预读秒数 */
   bitrate?: number;
   onFatal: (err: Error) => void;
@@ -450,6 +448,8 @@ export class MkvRemuxer {
         if (h && h.size > 0 && h.size < 64 * 1024 * 1024) {
           const all = await this.src.read(this.info.cuesPosition, Math.min(this.size, this.info.cuesPosition + h.headerSize + h.size));
           this.cues = parseCues(all, this.info, probe.video.number);
+          const st = this.opts.subtitles?.trackNumbers;
+          if (st?.length) this.subCues = parseTrackCues(all, this.info, new Set(st));
         }
       } catch (e) {
         this.opts.log?.('cues failed', e);
@@ -613,16 +613,48 @@ export class MkvRemuxer {
     this.listeners.push([type, fn]);
   }
 
-  private subTrack?: MkvTrack;
+  private subCues: TrackCue[] = [];
+  private _subNums: Set<number> | null = null;
+  private get subNums(): Set<number> {
+    if (!this._subNums) this._subNums = new Set(this.opts.subtitles?.trackNumbers || []);
+    return this._subNums;
+  }
 
   private wanted(): Set<number> {
     const s = new Set<number>([this.probe.video.number]);
     if (this.audioTrack) s.add(this.audioTrack.number);
-    if (this.opts.subtitleOrder !== undefined && !this.subTrack) {
-      this.subTrack = this.info.tracks.find((t) => t.order === this.opts.subtitleOrder && t.codecId === 'S_HDMV/PGS');
-    }
-    if (this.subTrack) s.add(this.subTrack.number);
+    for (const n of this.opts.subtitles?.trackNumbers || []) s.add(n);
     return s;
+  }
+
+  /**
+   * 补读 t 时刻正在显示的字幕：它可能位于更早的 Cluster 里。
+   * 利用索引里字幕块的精确位置只读这几个小块，不需要往回多读视频。
+   */
+  async loadSubtitleAt(t: number) {
+    const subs = this.opts.subtitles;
+    const tn = subs?.selectedTrackNumber;
+    if (!subs || tn === undefined || !this.src?.seekable || !this.subCues.length) return;
+    const list = this.subCues
+      .filter((c) => c.track === tn && c.rel !== undefined && c.time <= t + 0.5 && c.time >= t - 30 && (c.duration === undefined || c.time + c.duration > t - 0.5))
+      .slice(-3);
+    for (const c of list) {
+      try {
+        const ch = await this.src.read(c.cluster, c.cluster + 12);
+        const h = readElementHeader(ch, 0);
+        if (!h || this.destroyed) continue;
+        const pos = c.cluster + h.headerSize + c.rel!;
+        const bh = await this.src.read(pos, pos + 16);
+        const e = readElementHeader(bh, 0);
+        if (!e || e.size < 0 || e.size > 4 * 1024 * 1024) continue;
+        const all = await this.src.read(pos, pos + e.headerSize + e.size);
+        const b = parseLoneBlock(all, this.info);
+        if (!b || b.track !== tn || this.destroyed) continue;
+        subs.push(b.track, c.time, b.data, b.duration ?? c.duration);
+      } catch (err) {
+        this.opts.log?.('subtitle lookback failed', err);
+      }
+    }
   }
 
   /** 跳转目标对应的文件位置；没有 Cues 时按平均码率估算（需要重新对齐到 Cluster） */
@@ -652,8 +684,6 @@ export class MkvRemuxer {
     this.abort = null;
     this.pumping = false;
     this.eos = false;
-    // 有图形字幕时往前多读约 10 秒：已经开始显示的字幕块可能位于更早的 Cluster 里
-    if (this.opts.subtitleOrder !== undefined && this.wanted() && this.subTrack) t = Math.max(0, t - 10);
     const c = this.cueFor(t);
     this.filePos = c.pos;
     this.lastFed = -1;
@@ -661,8 +691,9 @@ export class MkvRemuxer {
     this.reader = new ClusterReader(this.info, this.filePos, this.wanted(), c.resync);
     this.vpack?.reset();
     this.apack?.reset();
-    this.opts.onSubtitleReset?.();
+    this.opts.subtitles?.onReset();
     void this.pump();
+    void this.loadSubtitleAt(t);
   }
 
   private buffered(t: number): number {
@@ -767,8 +798,8 @@ export class MkvRemuxer {
   private feed(frames: MkvFrame[]) {
     const vnum = this.probe.video.number;
     for (const f of frames) {
-      if (this.subTrack && f.track === this.subTrack.number) {
-        this.opts.onSubtitle?.(f.pts, f.data, f.duration);
+      if (f.track !== vnum && this.subNums.has(f.track)) {
+        this.opts.subtitles!.push(f.track, f.pts, f.data, f.duration);
       } else if (f.track === vnum) {
         this.vpack!.push(f);
         this.lastFed = f.pts;

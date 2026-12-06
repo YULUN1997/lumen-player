@@ -14,7 +14,8 @@ import { buildDeviceProfile, detectCapabilities } from './deviceProfile';
 import { analyzeTranscodeUrl, isMatroska, planStream, remuxPlan, StreamAttachment, type StreamPlan } from './engine';
 import { SeekBar } from './SeekBar';
 import { activeCues, isTextSubtitle, SubtitleController, subtitleKind } from './subtitles';
-import { isPgs, PgsRenderer } from './pgs';
+import { PgsRenderer } from './pgs';
+import { embeddedCodecSupported } from './mkv/subs';
 
 type SheetKind = null | 'audio' | 'sub' | 'settings' | 'speed' | 'quality';
 
@@ -183,8 +184,27 @@ function Player({ itemId }: { itemId: string }) {
       if (!ctrl) return;
       ctrl.clear();
       setCueHtml('');
-      if (index < 0) return;
+      const store = p.remux ? attachRef.current?.embeddedSubs : null;
+      if (index < 0) {
+        store?.unselect();
+        pgsRef.current?.clear();
+        return;
+      }
       const s = p.mediaSource.MediaStreams.find((m) => m.Type === 'Subtitle' && m.Index === index);
+      // 本地转封装：内嵌字幕直接从 MKV 里读出（不需要服务器提取或烧录）
+      if (store && s && !s.IsExternal && store.has(index)) {
+        if (store.kindOf(index) === 'pgs') {
+          if (pgsRef.current) store.selectPgs(index, pgsRef.current);
+        } else {
+          pgsRef.current?.clear();
+          const live = store.selectText(index);
+          if (live) ctrl.attachLive(live);
+        }
+        attachRef.current?.loadSubtitleAt(videoRef.current?.currentTime || 0);
+        return;
+      }
+      store?.unselect();
+      pgsRef.current?.clear();
       if (!s || !isTextSubtitle(s.Codec, s.IsTextSubtitleStream)) return; // 图形字幕已由服务器烧录
       const kind = subtitleKind(s.Codec);
       const url =
@@ -217,10 +237,10 @@ function Player({ itemId }: { itemId: string }) {
 
       const srcInfo = it.MediaSources?.find((m) => m.Id === o.sourceId) || it.MediaSources?.[0];
       const selectedSub = srcInfo?.MediaStreams.find((m) => m.Type === 'Subtitle' && m.Index === o.subIdx);
-      // PGS 图形字幕：本地转封装时直接从 MKV 读出并绘制，不需要服务器烧录
-      const pgsLocal =
-        !!selectedSub && isPgs(selectedSub.Codec) && !selectedSub.IsExternal && settings.localRemux && o.fallbackLevel === 0 && isMatroska(srcInfo?.Container);
-      const burnIn = !!selectedSub && !isTextSubtitle(selectedSub.Codec, selectedSub.IsTextSubtitleStream) && !pgsLocal;
+      // 内嵌字幕（PGS / SRT / ASS）：本地转封装时直接从 MKV 读出并在网页里显示，不需要服务器提取或烧录
+      const subLocal =
+        !!selectedSub && embeddedCodecSupported(selectedSub.Codec) && !selectedSub.IsExternal && settings.localRemux && o.fallbackLevel === 0 && isMatroska(srcInfo?.Container);
+      const burnIn = !!selectedSub && !isTextSubtitle(selectedSub.Codec, selectedSub.IsTextSubtitleStream) && !subLocal;
       const defaultAudio = srcInfo?.DefaultAudioStreamIndex ?? srcInfo?.MediaStreams.find((m) => m.Type === 'Audio')?.Index;
       // 浏览器无法在直接播放的文件里切换音轨：非默认音轨时改走转封装
       const nonDefaultAudio = o.audioIdx !== undefined && defaultAudio !== undefined && o.audioIdx !== defaultAudio;
@@ -241,7 +261,6 @@ function Player({ itemId }: { itemId: string }) {
         const rp = wantRemux ? remuxPlan(client, itemId, info, o.sourceId) : null;
         if (rp) {
           rp.audioOrder = o.audioIdx ?? rp.mediaSource.DefaultAudioStreamIndex ?? defaultAudio;
-          if (pgsLocal) rp.subtitleOrder = o.subIdx;
         }
         const p = rp || planStream(client, itemId, info, o.sourceId);
         planRef.current = p;
@@ -255,7 +274,6 @@ function Player({ itemId }: { itemId: string }) {
         const att = new StreamAttachment(video, (reason) => handleFatal(reason));
         attachRef.current = att;
         pgsRef.current?.clear();
-        if (p.remux && p.subtitleOrder !== undefined) att.pgsSink = pgsRef.current;
         // 启动看门狗（覆盖整个加载过程）：长时间没有画面时按失败处理（自动降级或报错），不再无限转圈
         window.clearTimeout(watchdog.current);
         watchdog.current = window.setTimeout(() => {
@@ -503,6 +521,7 @@ function Player({ itemId }: { itemId: string }) {
     const loop = () => {
       const ctrl = subsRef.current;
       const v = videoRef.current;
+      if (ctrl && v) ctrl.tick(v.currentTime);
       if (ctrl && v && ctrl.kind === 'vtt') {
         const html = activeCues(ctrl.cues, v.currentTime)
           .map((c) => c.html)
@@ -651,14 +670,16 @@ function Player({ itemId }: { itemId: string }) {
     const o = optsRef.current;
     if (!p || !o) return;
     const streams = p.mediaSource.MediaStreams;
-    const isImage = (i: number) => {
+    const store = p.remux ? attachRef.current?.embeddedSubs : null;
+    // 需要服务器烧录的字幕：图形字幕，且不能在本地显示
+    const needsBurn = (i: number) => {
       const s = streams.find((m) => m.Type === 'Subtitle' && m.Index === i);
-      return !!s && !isTextSubtitle(s.Codec, s.IsTextSubtitleStream);
+      if (!s || isTextSubtitle(s.Codec, s.IsTextSubtitleStream)) return false;
+      return !(store && !s.IsExternal && store.has(i));
     };
     optsRef.current = { ...o, subIdx: idx };
-    if (isImage(idx) || (prev >= 0 && isImage(prev))) {
-      const s = streams.find((m) => m.Type === 'Subtitle' && m.Index === idx);
-      if (isImage(idx) && !(p.remux && isPgs(s?.Codec))) toast(t('burnInNotice'));
+    if (needsBurn(idx) || (prev >= 0 && needsBurn(prev) && !p.remux)) {
+      if (needsBurn(idx)) toast(t('burnInNotice'));
       restartWith({ subIdx: idx }); // 需要服务器烧录（或取消烧录）
     } else {
       applySubtitle(p, idx);

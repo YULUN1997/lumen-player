@@ -50,6 +50,8 @@ export const ID = {
   CueTrackPositions: 0xb7,
   CueTrack: 0xf7,
   CueClusterPosition: 0xf1,
+  CueRelativePosition: 0xf0,
+  CueDuration: 0xb2,
   Void: 0xec,
   CRC32: 0xbf,
 } as const;
@@ -78,6 +80,8 @@ export interface MkvTrack {
   strippedHeader?: Uint8Array;
   /** 不支持的内容编码（zlib 等） */
   unsupportedEncoding?: boolean;
+  /** 数据经过 zlib 压缩（字幕轨常见；音视频轨不支持） */
+  zlib?: boolean;
   /** 杜比视界配置：BlockAddIDType（'dvcC' / 'dvvC'）及数据 */
   doviType?: string;
   doviConfig?: Uint8Array;
@@ -361,7 +365,10 @@ function parseTracks(buf: Uint8Array, start: number, end: number): MkvTrack[] {
                 if (x.id === ID.ContentCompSettings) settings = buf.slice(x.dataStart, x.dataStart + x.size);
               }
               if (algo === 3 && settings) t.strippedHeader = settings;
-              else t.unsupportedEncoding = true;
+              else {
+                if (algo === 0) t.zlib = true;
+                t.unsupportedEncoding = true;
+              }
             }
           }
           break;
@@ -415,6 +422,76 @@ export function parseCues(buf: Uint8Array, info: MkvInfo, videoTrack?: number): 
   out.sort((a, b) => a.time - b.time);
   // 去重（同一个 Cluster 可能出现多次）
   return out.filter((c, i) => i === 0 || c.position !== out[i - 1].position);
+}
+
+/** 字幕轨的索引项：可以直接按位置读取某一条字幕（跳转后补上已经开始显示的那条） */
+export interface TrackCue {
+  track: number;
+  time: number; // 秒
+  /** Cluster 的文件绝对偏移 */
+  cluster: number;
+  /** 块相对于 Cluster 数据开头的偏移 */
+  rel?: number;
+  duration?: number; // 秒
+}
+
+export function parseTrackCues(buf: Uint8Array, info: MkvInfo, tracks: Set<number>): TrackCue[] {
+  const h = readElementHeader(buf, 0);
+  if (!h || h.id !== ID.Cues) return [];
+  const end = Math.min(buf.length, h.headerSize + (h.size === UNKNOWN_SIZE ? buf.length : h.size));
+  const scale = info.timecodeScale / 1e9;
+  const out: TrackCue[] = [];
+  for (const cp of children(buf, h.headerSize, end)) {
+    if (cp.id !== ID.CuePoint) continue;
+    let time = -1;
+    for (const c of children(buf, cp.dataStart, cp.dataStart + cp.size)) {
+      if (c.id === ID.CueTime) time = readUint(buf, c.dataStart, c.size);
+      if (c.id === ID.CueTrackPositions && time >= 0) {
+        const e: TrackCue = { track: 0, time: time * scale, cluster: -1 };
+        for (const x of children(buf, c.dataStart, c.dataStart + c.size)) {
+          if (x.id === ID.CueTrack) e.track = readUint(buf, x.dataStart, x.size);
+          if (x.id === ID.CueClusterPosition) e.cluster = info.segmentDataStart + readUint(buf, x.dataStart, x.size);
+          if (x.id === ID.CueRelativePosition) e.rel = readUint(buf, x.dataStart, x.size);
+          if (x.id === ID.CueDuration) e.duration = readUint(buf, x.dataStart, x.size) * scale;
+        }
+        if (e.cluster >= 0 && tracks.has(e.track)) out.push(e);
+      }
+    }
+  }
+  return out.sort((a, b) => a.time - b.time);
+}
+
+/**
+ * 解析单独读取的一个块元素（BlockGroup 或 SimpleBlock，位于 data 开头），返回轨道号、数据和时长。
+ * 时间直接用索引里的 CueTime。
+ */
+export function parseLoneBlock(data: Uint8Array, info: MkvInfo): { track: number; data: Uint8Array; duration?: number } | null {
+  const h = readElementHeader(data, 0);
+  if (!h || h.size === UNKNOWN_SIZE) return null;
+  const endPos = Math.min(data.length, h.headerSize + h.size);
+  let block: Uint8Array | null = null;
+  let duration: number | undefined;
+  if (h.id === ID.SimpleBlock) block = data.subarray(h.headerSize, endPos);
+  else if (h.id === ID.BlockGroup) {
+    for (const c of children(data, h.headerSize, endPos)) {
+      if (c.id === ID.Block) block = data.subarray(c.dataStart, c.dataStart + c.size);
+      if (c.id === ID.BlockDuration) duration = (readUint(data, c.dataStart, c.size) * info.timecodeScale) / 1e9;
+    }
+  }
+  if (!block) return null;
+  const tn = readVint(block, 0);
+  if (!tn) return null;
+  const flags = block[tn.length + 2];
+  if ((flags >> 1) & 3) return null; // 字幕块不会使用 lacing
+  const track = info.tracks.find((t) => t.number === tn.value);
+  let payload = block.slice(tn.length + 3);
+  if (track?.strippedHeader) {
+    const o = new Uint8Array(track.strippedHeader.length + payload.length);
+    o.set(track.strippedHeader);
+    o.set(payload, track.strippedHeader.length);
+    payload = o;
+  }
+  return { track: tn.value, data: payload, duration };
 }
 
 // ---------------- 流式 Cluster 解析 ----------------

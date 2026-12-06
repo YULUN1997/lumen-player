@@ -54,6 +54,12 @@ const items = {
     ImageTags: { Primary: 'p2' }, BackdropImageTags: ['b2'], container: 'mkv', file: 'mkv/h264_ac3_pgs.mkv',
     streams: [vid('h264'), aud(1, 'ac3', 'eng', 6, true), aud(2, 'aac', 'chi', 2), sub(3, 'pgssub', 'chi', '中文 PGS')],
   },
+  m8: {
+    Id: 'm8', Name: '原始 MKV：多条内嵌字幕', Type: 'Movie', MediaType: 'Video', ParentId: 'v-movies', ProductionYear: 2020, RunTimeTicks: 60 * TICKS,
+    Genres: ['测试'], Overview: 'PGS、SRT、ASS 字幕都内嵌在 MKV 里，用于测试网页端字幕。', DateCreated: '2026-12-01T00:00:00Z',
+    ImageTags: { Primary: 'p2' }, BackdropImageTags: ['b2'], container: 'mkv', file: 'mkv/h264_multisub.mkv',
+    streams: [vid('h264'), aud(1, 'ac3', 'eng', 6, true), aud(2, 'aac', 'chi', 2), sub(3, 'pgssub', 'chi', '中文 PGS'), sub(4, 'subrip', 'chi', '中文 SRT'), sub(5, 'ass', 'chi', '中文 ASS')],
+  },
   m6: {
     Id: 'm6', Name: '原始 MKV：H.264 + DTS', Type: 'Movie', MediaType: 'Video', ParentId: 'v-movies', ProductionYear: 2021, RunTimeTicks: 60 * TICKS,
     Genres: ['测试'], Overview: '真实的 MKV 文件（DTS 5.1 + AC3），用于测试浏览器内 DTS 转码。', DateCreated: '2026-12-03T00:00:00Z',

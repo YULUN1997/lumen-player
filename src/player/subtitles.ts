@@ -1,6 +1,7 @@
 // 字幕：VTT 解析 + 自绘渲染；ASS/SSA 交给 assjs（DOM 渲染，使用系统字体，中文无需额外字体文件）
 
 import ASS from 'assjs';
+import type { AssEvent, LiveText } from './mkv/subs';
 
 export interface Cue {
   start: number;
@@ -19,7 +20,7 @@ function parseTimestamp(s: string): number {
 const escapeHtml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 /** 只保留 <i> <b> <u>，其余标签去除，防止 XSS */
-function sanitizeCue(raw: string): { html: string; text: string } {
+export function sanitizeCue(raw: string): { html: string; text: string } {
   const text = raw
     .replace(/<[^>]+>/g, '')
     .replace(/\{\\[^}]*\}/g, '')
@@ -80,6 +81,13 @@ export class SubtitleController {
   cues: Cue[] = [];
   kind: SubtitleKind | null = null;
   private loadId = 0;
+  private live: LiveText | null = null;
+  private liveVersion = -1;
+  private nativeAdded = new WeakSet<Cue>();
+  private assBuilt = new WeakSet<AssEvent>();
+  private assDelay = 0;
+  private assVersion = -1;
+  private lastTick = 0;
 
   constructor(
     private video: HTMLVideoElement,
@@ -104,6 +112,72 @@ export class SubtitleController {
     this.buildNativeTrack();
   }
 
+  /** 内嵌字幕：随视频读取不断增加 */
+  attachLive(live: LiveText) {
+    this.clear();
+    this.live = live;
+    this.kind = live.kind;
+    this.cues = live.cues;
+    this.liveVersion = -1;
+    this.buildNativeTrack();
+    this.tick(this.video.currentTime, true);
+  }
+
+  /** 每帧调用：把新读到的字幕补进去 */
+  tick(t: number, force = false) {
+    const live = this.live;
+    if (!live) return;
+    const now = performance.now();
+    if (!force && now - this.lastTick < 250) return;
+    this.lastTick = now;
+    // iPhone 原生全屏用的 TextTrack
+    if (this.track && live.version !== this.liveVersion) {
+      for (const c of live.cues) {
+        if (this.nativeAdded.has(c)) continue;
+        this.nativeAdded.add(c);
+        try {
+          this.track.addCue(new VTTCue(c.start, c.end, c.text));
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    this.liveVersion = live.version;
+    if (live.kind !== 'ass' || (this.ass && this.assVersion === live.version)) return;
+    // ASS：assjs 只能整体加载。只在快要用到新对白时重建（尽量选在没有字幕显示的时刻）
+    let pendingSoon = Infinity;
+    for (const e of live.events) {
+      if (e.end < t - 1 || this.assBuilt.has(e)) continue;
+      pendingSoon = Math.min(pendingSoon, e.start - t);
+      if (e.start > t + 30) break;
+    }
+    if (!this.ass && !live.events.length) return;
+    const showing = this.ass ? live.events.some((e) => this.assBuilt.has(e) && e.start <= t && e.end > t) : false;
+    if (this.ass && !(pendingSoon < 3 || (pendingSoon < 20 && !showing))) return;
+    this.rebuildAss(live);
+  }
+
+  private rebuildAss(live: LiveText) {
+    if (this.ass) {
+      try {
+        this.ass.destroy();
+      } catch {
+        /* ignore */
+      }
+      this.ass = null;
+    }
+    this.assContainer.innerHTML = '';
+    const content = live.assHeader + live.events.map((e) => e.line).join('\n') + '\n';
+    for (const e of live.events) this.assBuilt.add(e);
+    this.assVersion = live.version;
+    try {
+      this.ass = new ASS(content, this.video, { container: this.assContainer, resampling: 'video_height' });
+      this.ass.delay = this.assDelay;
+    } catch (err) {
+      console.warn('[subtitles] ass failed', err);
+    }
+  }
+
   /** iPhone 只能使用 video 原生全屏，此时自绘字幕不可见，需要 TextTrack */
   private buildNativeTrack() {
     if (typeof VTTCue === 'undefined') return;
@@ -121,6 +195,7 @@ export class SubtitleController {
   }
 
   set delay(d: number) {
+    this.assDelay = d;
     if (this.ass) this.ass.delay = d;
   }
 
@@ -143,6 +218,10 @@ export class SubtitleController {
     }
     this.cues = [];
     this.kind = null;
+    this.live = null;
+    this.assVersion = -1;
+    this.assBuilt = new WeakSet();
+    this.nativeAdded = new WeakSet();
   }
 }
 

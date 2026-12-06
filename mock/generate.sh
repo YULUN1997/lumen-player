@@ -95,3 +95,7 @@ ffmpeg -hide_banner -loglevel error -y -i "$OUT/mkv/h264_ac3.mkv" -f lavfi -i "$
   -c:a:0 dca -strict -2 -b:a:0 1509k -c:a:1 ac3 -metadata:s:a:0 title="DTS 5.1" "$OUT/mkv/h264_dts.mkv"
 ffmpeg -hide_banner -loglevel error -y -i "$OUT/mkv/h264_ac3.mkv" -f lavfi -i "$AE" -t 60 -map 0:v -map 1:a -c:v copy \
   -c:a:0 truehd -strict -2 -metadata:s:a:0 title="TrueHD 5.1" "$OUT/mkv/h264_truehd.mkv"
+
+# 多字幕 MKV：PGS + SRT + ASS 都内嵌（测试网页端字幕切换）
+ffmpeg -hide_banner -loglevel error -y -i "$OUT/mkv/h264_ac3_pgs.mkv" -i "$OUT/subs.srt" -i "$OUT/subs.ass" -map 0 -map 1 -map 2 -c copy \
+  -metadata:s:s:1 language=chi -metadata:s:s:1 title="中文 SRT" -metadata:s:s:2 language=chi -metadata:s:s:2 title="中文 ASS" "$OUT/mkv/h264_multisub.mkv"
