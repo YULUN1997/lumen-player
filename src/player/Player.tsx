@@ -228,7 +228,8 @@ function Player({ itemId }: { itemId: string }) {
       const token = ++startToken.current;
       const video = videoRef.current;
       if (!video) return;
-      const wasPlaying = o.autoplay ?? (planRef.current ? !video.paused : true);
+      const wasPlaying = o.autoplay ?? (planRef.current ? !video.paused || video.dataset.lumenRebuffer === '1' : true);
+      delete video.dataset.lumenRebuffer;
       stopSession(false);
       optsRef.current = { ...o, autoplay: undefined };
       setStatus('loading');
@@ -371,7 +372,7 @@ function Player({ itemId }: { itemId: string }) {
       if (planRef.current?.remux) remuxFailNote.current = `本地转封装失败：${reason} · ${attachRef.current?.remuxDebug() || ''}`;
       if (o.fallbackLevel < 2) {
         toast(t('retryingCompat'));
-        startRef.current({ ...o, startSec: pos, fallbackLevel: o.fallbackLevel + 1, autoplay: v ? !v.paused || v.currentTime < 0.5 : true }, it);
+        startRef.current({ ...o, startSec: pos, fallbackLevel: o.fallbackLevel + 1, autoplay: v ? !v.paused || v.currentTime < 0.5 || v.dataset.lumenRebuffer === '1' : true }, it);
       } else {
         setErrorMsg([reason, remuxFailNote.current].filter(Boolean).join('\n'));
         setStatus('error');
@@ -451,6 +452,11 @@ function Player({ itemId }: { itemId: string }) {
       setNeedsTap(false);
     };
     const onPause = () => {
+      // 播放器为了攒缓冲而暂停：界面仍按“缓冲中”显示
+      if (v.dataset.lumenRebuffer === '1') {
+        setWaiting(true);
+        return;
+      }
       setPlaying(false);
       if (planRef.current) client.reportProgress(reportBody('Pause'));
     };
@@ -459,7 +465,9 @@ function Player({ itemId }: { itemId: string }) {
       if (planRef.current) client.reportProgress(reportBody('Unpause'));
     };
     const onWaiting = () => setWaiting(true);
-    const onCanPlay = () => setWaiting(false);
+    const onCanPlay = () => {
+      if (v.dataset.lumenRebuffer !== '1') setWaiting(false);
+    };
     const onTime = () => {
       setCurrent(v.currentTime);
       const b = v.buffered;
@@ -580,6 +588,13 @@ function Player({ itemId }: { itemId: string }) {
   const togglePlay = useCallback(() => {
     const v = videoRef.current;
     if (!v) return;
+    if (v.dataset.lumenRebuffer === '1') {
+      // 缓冲中用户点了暂停：取消自动继续
+      delete v.dataset.lumenRebuffer;
+      setPlaying(false);
+      setWaiting(false);
+      return;
+    }
     if (v.paused) v.play().catch(() => setNeedsTap(true));
     else v.pause();
   }, []);
@@ -761,7 +776,12 @@ function Player({ itemId }: { itemId: string }) {
       }
     };
     set('play', () => videoRef.current?.play());
-    set('pause', () => videoRef.current?.pause());
+    set('pause', () => {
+      const v = videoRef.current;
+      if (!v) return;
+      delete v.dataset.lumenRebuffer;
+      v.pause();
+    });
     set('seekbackward', (d) => seekBy(-(d.seekOffset || step)));
     set('seekforward', (d) => seekBy(d.seekOffset || step));
     set('seekto', (d) => d.seekTime !== undefined && seekTo(d.seekTime));

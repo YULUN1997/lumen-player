@@ -60,6 +60,12 @@ const items = {
     ImageTags: { Primary: 'p2' }, BackdropImageTags: ['b2'], container: 'mkv', file: 'mkv/h264_multisub.mkv',
     streams: [vid('h264'), aud(1, 'ac3', 'eng', 6, true), aud(2, 'aac', 'chi', 2), sub(3, 'pgssub', 'chi', '中文 PGS'), sub(4, 'subrip', 'chi', '中文 SRT'), sub(5, 'ass', 'chi', '中文 ASS')],
   },
+  m9: {
+    Id: 'm9', Name: '原始 MKV：超高码率 50 Mbps', Type: 'Movie', MediaType: 'Video', ParentId: 'v-movies', ProductionYear: 2019, RunTimeTicks: 90 * TICKS,
+    Genres: ['测试'], Overview: '1080p 50 Mbps，用于测试高码率缓冲。', DateCreated: '2026-11-30T00:00:00Z',
+    ImageTags: { Primary: 'p1' }, BackdropImageTags: ['b1'], container: 'mkv', file: 'mkv/h264_highrate.mkv', Bitrate: 51000000,
+    streams: [vid('h264', 1920, 1080), aud(1, 'ac3', 'eng', 2, true)],
+  },
   m6: {
     Id: 'm6', Name: '原始 MKV：H.264 + DTS', Type: 'Movie', MediaType: 'Video', ParentId: 'v-movies', ProductionYear: 2021, RunTimeTicks: 60 * TICKS,
     Genres: ['测试'], Overview: '真实的 MKV 文件（DTS 5.1 + AC3），用于测试浏览器内 DTS 转码。', DateCreated: '2026-12-03T00:00:00Z',
@@ -112,7 +118,7 @@ function dto(it, full = false) {
 
 function mediaSource(it) {
   return {
-    Id: it.Id, Name: it.Name, Container: it.container, Protocol: 'File', RunTimeTicks: it.RunTimeTicks, Size: it.file ? fs.statSync(path.join(ROOT, it.file)).size : 1.5e9, Bitrate: 8e6,
+    Id: it.Id, Name: it.Name, Container: it.container, Protocol: 'File', RunTimeTicks: it.RunTimeTicks, Size: it.file ? fs.statSync(path.join(ROOT, it.file)).size : 1.5e9, Bitrate: it.Bitrate || 8e6,
     SupportsDirectPlay: false, SupportsDirectStream: false, SupportsTranscoding: true, MediaStreams: it.streams,
     DefaultAudioStreamIndex: it.streams.find((s) => s.Type === 'Audio' && s.IsDefault)?.Index,
     DefaultSubtitleStreamIndex: it.streams.find((s) => s.Type === 'Subtitle' && s.IsDefault)?.Index,

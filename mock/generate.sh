@@ -99,3 +99,7 @@ ffmpeg -hide_banner -loglevel error -y -i "$OUT/mkv/h264_ac3.mkv" -f lavfi -i "$
 # 多字幕 MKV：PGS + SRT + ASS 都内嵌（测试网页端字幕切换）
 ffmpeg -hide_banner -loglevel error -y -i "$OUT/mkv/h264_ac3_pgs.mkv" -i "$OUT/subs.srt" -i "$OUT/subs.ass" -map 0 -map 1 -map 2 -c copy \
   -metadata:s:s:1 language=chi -metadata:s:s:1 title="中文 SRT" -metadata:s:s:2 language=chi -metadata:s:s:2 title="中文 ASS" "$OUT/mkv/h264_multisub.mkv"
+
+# 超高码率（测试缓冲）
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=1920x1080:rate=24,noise=alls=40:allf=t" -f lavfi -i "sine=frequency=440:sample_rate=48000" -t 90 -map 0:v -map 1:a \
+  -c:v libx264 -preset ultrafast -b:v 50M -maxrate 50M -bufsize 50M -g 48 -pix_fmt yuv420p -c:a ac3 -b:a 640k "$OUT/mkv/h264_highrate.mkv"

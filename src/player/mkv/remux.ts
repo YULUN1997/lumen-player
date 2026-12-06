@@ -4,7 +4,8 @@
 import { ClusterReader, parseCues, parseHeader, parseLoneBlock, parseTrackCues, readElementHeader, type CuePoint, type MkvFrame, type MkvInfo, type MkvTrack, type TrackCue } from './matroska';
 import type { EmbeddedSubtitles } from './subs';
 export { EmbeddedSubtitles } from './subs';
-import { netStats, openSource, type ByteSource, type ByteStream } from './source';
+import { activeMbps, decayNetStats, netStats, openSource, type ByteSource, type ByteStream, type StreamOptions } from './source';
+import { isIOS, isIPhone } from '../../lib/platform';
 import { UnsupportedCodecError, initSegment, makeTrack, mediaSegment, type Mp4Sample, type Mp4Track } from './mp4';
 import type { AudioSink } from '../audio/tcpacker';
 import { transcodeKind } from '../audio/kinds';
@@ -29,7 +30,12 @@ function concatBytes(parts: Uint8Array[], n: number) {
   return out;
 }
 /** 预读的数据量上限（字节）：Safari 的 SourceBuffer 大约只有几百 MB */
-const AHEAD_BYTES = 160 * 1024 * 1024;
+/** 预读的字节预算：Mac 内存充足；iPhone / iPad 上浏览器会更早清理 */
+function aheadBudget() {
+  if (isIPhone) return 150 * 1024 * 1024;
+  if (isIOS) return 250 * 1024 * 1024;
+  return 500 * 1024 * 1024;
+}
 const BEHIND = 20; // 秒：保留已播放部分
 
 export class RemuxError extends Error {
@@ -273,7 +279,14 @@ class SbQueue {
   private busy = false;
   private idleWaiters: (() => void)[] = [];
   error: Error | null = null;
-  constructor(public sb: SourceBuffer, private onError: (e: Error) => void, private makeRoom: () => boolean) {
+  /** 队列清空时（可以继续读取） */
+  onDrain?: () => void;
+  constructor(
+    public sb: SourceBuffer,
+    private onError: (e: Error) => void,
+    /** 空间不足：返回可以删除到的时间点（0 表示暂时没有可删的） */
+    private onQuota: () => number,
+  ) {
     sb.addEventListener('updateend', () => {
       this.busy = false;
       this.next();
@@ -308,6 +321,7 @@ class SbQueue {
       const w = this.idleWaiters;
       this.idleWaiters = [];
       w.forEach((f) => f());
+      this.onDrain?.();
       return;
     }
     try {
@@ -317,9 +331,19 @@ class SbQueue {
     } catch (e) {
       this.busy = false;
       if (e instanceof DOMException && e.name === 'QuotaExceededError' && item.data) {
-        // 空间不足：腾出已播放部分后重试
+        // 空间不足：先删除已播放部分（排在这段数据之前），删不了就等播放往前走
         this.q.unshift(item);
-        if (!this.makeRoom()) setTimeout(() => this.next(), 1000);
+        const end = this.onQuota();
+        let canRemove = false;
+        try {
+          canRemove = end > 0 && this.sb.buffered.length > 0 && this.sb.buffered.start(0) < end - 0.5;
+        } catch {
+          /* ignore */
+        }
+        if (canRemove) {
+          this.q.unshift({ remove: [0, end] });
+          this.next();
+        } else setTimeout(() => this.next(), 1000);
         return;
       }
       this.onError(e instanceof Error ? e : new RemuxError('Append'));
@@ -353,6 +377,13 @@ export class MkvRemuxer {
   private src!: ByteSource;
   private stream: ByteStream | null = null;
   private retries = 0;
+  private bitrate = 0;
+  private streamOpts: StreamOptions | undefined;
+  private quotaHits = 0;
+  /** 浏览器缓冲区能容纳的秒数（满过之后才知道） */
+  private capacity = 0;
+  /** 播放中缓冲耗尽的次数（诊断用） */
+  stalls = 0;
   private speed = { t: 0, bytes: 0, mbps: 0 };
   /** 因为不能分段读取而放弃的续播位置（秒） */
   restartedFromZero = 0;
@@ -383,7 +414,15 @@ export class MkvRemuxer {
     this.size = this.opts.size || probe.size || 0;
     if (!this.size) throw new RemuxError('NoSize');
     const bitrate = this.opts.bitrate || (this.info.duration > 0 ? (this.size * 8) / this.info.duration : 0);
-    if (bitrate > 0) this.ahead = Math.max(12, Math.min(45, (AHEAD_BYTES * 8) / bitrate));
+    this.bitrate = bitrate;
+    // 预读：按设备内存定一个字节预算，高码率片源也至少预读 15 秒
+    if (bitrate > 0) this.ahead = Math.max(15, Math.min(120, (aheadBudget() * 8) / bitrate));
+    // 并行下载：每段约 2 秒的数据（2–16 MB）
+    this.streamOpts = {
+      size: this.size,
+      connections: Number(localStorage.getItem('lumen.connections')) || (isIPhone ? 3 : 4),
+      chunk: Math.max(2, Math.min(16, bitrate > 0 ? (bitrate / 8 / 1048576) * 2 : 8)) * 1048576,
+    };
 
     // 音轨：请求的不支持时换一个支持的；都不支持就只放视频
     let audio = probe.audio;
@@ -430,11 +469,12 @@ export class MkvRemuxer {
     const vt = makeTrack(probe.video, 1);
     this.vpack = new VideoPacker(vt, probe.video.defaultDuration || 1 / 24);
     const onErr = (e: Error) => this.fail(e);
-    this.vq = new SbQueue(ms.addSourceBuffer(`video/mp4; codecs="${vt.codec}"`), onErr, () => this.makeRoom());
+    this.vq = new SbQueue(ms.addSourceBuffer(`video/mp4; codecs="${vt.codec}"`), onErr, () => this.onQuota());
+    this.vq.onDrain = () => void this.pump();
     this.vq.append(initSegment(vt), true);
     if (audio) {
       const codec = audioCodecString(audio)!;
-      this.aq = new SbQueue(ms.addSourceBuffer(`audio/mp4; codecs="${codec}"`), onErr, () => this.makeRoom());
+      this.aq = new SbQueue(ms.addSourceBuffer(`audio/mp4; codecs="${codec}"`), onErr, () => this.onQuota());
       this.apack = tcSink || new AudioPacker(audio, 2);
     }
 
@@ -458,10 +498,21 @@ export class MkvRemuxer {
 
     this.on(v, 'seeking', () => this.onSeeking());
     this.on(v, 'timeupdate', () => this.pump());
-    this.on(v, 'waiting', () => this.pump());
+    this.on(v, 'waiting', () => {
+      if (!v.seeking && v.currentTime > 0.5 && !this.eos && !v.paused) {
+        this.stalls++;
+        this.startRebuffer();
+      }
+      void this.pump();
+    });
 
     this.stage = 'streaming';
-    this.gapTimer = window.setInterval(() => this.jumpGap(), 500);
+    this.gapTimer = window.setInterval(() => {
+      this.checkRebuffer();
+      this.jumpGap();
+      // 暂停时也继续缓冲
+      void this.pump();
+    }, 500);
     // 服务器不支持分段读取时，续播到很靠后的位置需要先下载前面所有内容：改为从头播放
     if (!this.src.seekable && startTime > 60) {
       this.restartedFromZero = startTime;
@@ -552,6 +603,38 @@ export class MkvRemuxer {
     throw new RemuxError('Attach', `无法挂载 MediaSource（${errors.join('; ')}）`);
   }
 
+  /**
+   * 缓冲耗尽时：浏览器拿到一点数据就会继续播放、马上又卡住，形成连续的小卡顿。
+   * 这里先暂停，攒够几秒再继续（界面上显示为缓冲中，不算用户暂停）。
+   */
+  private rebuffering = false;
+  private startRebuffer() {
+    const v = this.video;
+    const t = v.currentTime;
+    if (this.rebuffering || this.buffered(t) - t > 1) return;
+    this.rebuffering = true;
+    v.dataset.lumenRebuffer = '1';
+    v.pause();
+  }
+
+  private checkRebuffer() {
+    if (!this.rebuffering) return;
+    const v = this.video;
+    // 用户在缓冲时自己点了暂停 / 播放：不再自动处理
+    if (v.dataset.lumenRebuffer !== '1') {
+      this.rebuffering = false;
+      return;
+    }
+    const t = v.currentTime;
+    const ahead = this.buffered(t) - t;
+    const target = Math.min(5, this.ahead * 0.5);
+    if (ahead >= target || this.eos || this.filePos >= this.size) {
+      this.rebuffering = false;
+      delete v.dataset.lumenRebuffer;
+      v.play().catch(() => undefined);
+    }
+  }
+
   /** Safari 遇到缓冲区开头的小空隙会一直等待；这里像 hls.js 一样跳过去 */
   private jumpGap() {
     const v = this.video;
@@ -574,6 +657,7 @@ export class MkvRemuxer {
 
   /** 诊断信息：阶段、已下载、缓冲区、readyState */
   debug(): string {
+    decayNetStats();
     const r = (sb?: SourceBuffer) => {
       if (!sb) return '-';
       try {
@@ -595,7 +679,7 @@ export class MkvRemuxer {
     const ahead = this.buffered(v.currentTime) - v.currentTime;
     return [
       this.stage,
-      `下载速度 ${this.speed.mbps.toFixed(1)} Mbps · 已缓冲 ${Math.max(0, ahead).toFixed(1)}s/${Math.round(this.ahead)}s`,
+      `下载速度 ${(activeMbps() || this.speed.mbps).toFixed(1)} Mbps（${netStats.connections} 个连接）/ 片源 ${(this.bitrate / 1e6).toFixed(1)} Mbps${this.bitrate && activeMbps() && activeMbps() < this.bitrate / 1e6 * 1.15 ? ' ⚠️网速不足' : ''} · 已缓冲 ${Math.max(0, ahead).toFixed(1)}s/${Math.round(this.ahead)}s${this.quotaHits ? `（缓冲区满 ${this.quotaHits} 次）` : ''} · 卡顿 ${this.stalls} 次`,
       this.attachMode,
       this.probe?.sourceNote,
       `已下载 ${(netStats.bytes / 1048576).toFixed(1)}MB/${netStats.requests}次 HTTP${netStats.lastStatus}`,
@@ -716,16 +800,33 @@ export class MkvRemuxer {
     this.startAt(t);
   }
 
-  private makeRoom(): boolean {
+  /** 浏览器的缓冲区满了：以后少预读一点，并删除已经播放过的部分 */
+  private onQuota(): number {
     const t = this.video.currentTime;
-    if (t - 5 <= 0) return false;
-    this.vq?.remove(0, t - 5);
-    this.aq?.remove(0, t - 5);
-    return true;
+    const be = this.buffered(t);
+    // 浏览器能容纳的总秒数 ≈ 当前缓冲区的总长度；减去要保留的已播放部分就是可以预读的
+    let start = t;
+    try {
+      const b = this.vq?.sb.buffered;
+      if (b?.length) start = Math.min(t, b.start(0));
+    } catch {
+      /* ignore */
+    }
+    const capacity = be - start;
+    this.capacity = this.capacity ? Math.min(this.capacity, capacity) : capacity;
+    const lowered = Math.max(8, Math.min(this.ahead, this.capacity * 0.9 - this.behind));
+    if (lowered < this.ahead - 1) {
+      this.opts.log?.('quota: read-ahead', this.ahead.toFixed(0), '→', lowered.toFixed(0));
+      this.ahead = lowered;
+      this.quotaHits++;
+    }
+    return t - 3 > 0 ? t - 3 : 0;
   }
 
+
   private async pump(): Promise<void> {
-    if (this.pumping || this.destroyed || this.eos || !this.ms || this.ms.readyState === 'closed') return;
+    // 还没开始读取（例如还在读索引）时不处理
+    if (this.pumping || this.destroyed || this.eos || !this.reader || !this.ms || this.ms.readyState === 'closed') return;
     this.pumping = true;
     const gen = this.gen;
     try {
@@ -746,7 +847,7 @@ export class MkvRemuxer {
           await this.finish(gen);
           break;
         }
-        if (!this.stream) this.stream = this.src.openStream(this.filePos);
+        if (!this.stream) this.stream = this.src.openStream(this.filePos, this.streamOpts);
         // 攒够约 1 MB（或流结束）再交给解析器，减少大帧被反复拼接
         const parts: Uint8Array[] = [];
         let n = 0;
@@ -822,12 +923,21 @@ export class MkvRemuxer {
     if (a) this.aq!.append(a);
   }
 
+  /** 保留多少秒已播放的部分：码率越高保留越少，把空间留给预读 */
+  private get behind(): number {
+    let keep = this.bitrate > 0 ? (aheadBudget() * 0.15 * 8) / this.bitrate : BEHIND;
+    // 浏览器缓冲区容量已知（满过）时，已播放部分最多占 15%
+    if (this.capacity) keep = Math.min(keep, this.capacity * 0.15);
+    return Math.max(4, Math.min(BEHIND, keep));
+  }
+
   private trimBehind(t: number) {
-    if (t > BEHIND + 5) {
+    const keep = this.behind;
+    if (t > keep + 3) {
       for (const q of [this.vq, this.aq]) {
         if (!q) continue;
         const b = q.sb.buffered;
-        if (b.length && b.start(0) < t - BEHIND - 5) q.remove(0, t - BEHIND);
+        if (b.length && b.start(0) < t - keep - 3) q.remove(0, t - keep);
       }
     }
   }
@@ -857,6 +967,7 @@ export class MkvRemuxer {
 
   destroy() {
     this.destroyed = true;
+    delete this.video.dataset.lumenRebuffer;
     this.gen++;
     clearInterval(this.gapTimer);
     this.stream?.close();

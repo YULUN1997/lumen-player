@@ -13,7 +13,7 @@ import { storage, type Session } from '../lib/storage';
 import { deviceName } from '../lib/platform';
 
 export const APP_NAME = 'Lumen';
-export const APP_VERSION = '1.2.1';
+export const APP_VERSION = '1.3.0';
 
 export class ApiError extends Error {
   status: number;
