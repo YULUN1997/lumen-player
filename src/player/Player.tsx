@@ -13,6 +13,7 @@ import { buildDeviceProfile, detectCapabilities } from './deviceProfile';
 import { analyzeTranscodeUrl, isMatroska, planStream, remuxPlan, StreamAttachment, type StreamPlan } from './engine';
 import { SeekBar } from './SeekBar';
 import { activeCues, isTextSubtitle, SubtitleController, subtitleKind } from './subtitles';
+import { isPgs, PgsRenderer } from './pgs';
 
 type SheetKind = null | 'audio' | 'sub' | 'settings' | 'speed' | 'quality';
 
@@ -64,6 +65,8 @@ function Player({ itemId }: { itemId: string }) {
   const videoRef = useRef<VideoEl>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const assRef = useRef<HTMLDivElement>(null);
+  const pgsCanvasRef = useRef<HTMLCanvasElement>(null);
+  const pgsRef = useRef<PgsRenderer | null>(null);
   const attachRef = useRef<StreamAttachment | null>(null);
   const subsRef = useRef<SubtitleController | null>(null);
   const optsRef = useRef<StartOpts | null>(null);
@@ -158,7 +161,10 @@ function Player({ itemId }: { itemId: string }) {
       window.clearTimeout(watchdog.current);
       attachRef.current?.destroy();
       attachRef.current = null;
-      if (final) subsRef.current?.clear();
+      if (final) {
+        subsRef.current?.clear();
+        pgsRef.current?.clear();
+      }
       planRef.current = null;
     },
     [client, reportBody],
@@ -205,7 +211,10 @@ function Player({ itemId }: { itemId: string }) {
 
       const srcInfo = it.MediaSources?.find((m) => m.Id === o.sourceId) || it.MediaSources?.[0];
       const selectedSub = srcInfo?.MediaStreams.find((m) => m.Type === 'Subtitle' && m.Index === o.subIdx);
-      const burnIn = !!selectedSub && !isTextSubtitle(selectedSub.Codec, selectedSub.IsTextSubtitleStream);
+      // PGS 图形字幕：本地转封装时直接从 MKV 读出并绘制，不需要服务器烧录
+      const pgsLocal =
+        !!selectedSub && isPgs(selectedSub.Codec) && !selectedSub.IsExternal && settings.localRemux && o.fallbackLevel === 0 && isMatroska(srcInfo?.Container);
+      const burnIn = !!selectedSub && !isTextSubtitle(selectedSub.Codec, selectedSub.IsTextSubtitleStream) && !pgsLocal;
       const defaultAudio = srcInfo?.DefaultAudioStreamIndex ?? srcInfo?.MediaStreams.find((m) => m.Type === 'Audio')?.Index;
       // 浏览器无法在直接播放的文件里切换音轨：非默认音轨时改走转封装
       const nonDefaultAudio = o.audioIdx !== undefined && defaultAudio !== undefined && o.audioIdx !== defaultAudio;
@@ -224,7 +233,10 @@ function Player({ itemId }: { itemId: string }) {
         if (token !== startToken.current) return;
         if (info.ErrorCode && !wantRemux) throw new Error(info.ErrorCode);
         const rp = wantRemux ? remuxPlan(client, itemId, info, o.sourceId) : null;
-        if (rp) rp.audioOrder = o.audioIdx ?? rp.mediaSource.DefaultAudioStreamIndex ?? defaultAudio;
+        if (rp) {
+          rp.audioOrder = o.audioIdx ?? rp.mediaSource.DefaultAudioStreamIndex ?? defaultAudio;
+          if (pgsLocal) rp.subtitleOrder = o.subIdx;
+        }
         const p = rp || planStream(client, itemId, info, o.sourceId);
         planRef.current = p;
         setPlan(p);
@@ -236,6 +248,8 @@ function Player({ itemId }: { itemId: string }) {
 
         const att = new StreamAttachment(video, (reason) => handleFatal(reason));
         attachRef.current = att;
+        pgsRef.current?.clear();
+        if (p.remux && p.subtitleOrder !== undefined) att.pgsSink = pgsRef.current;
         // 启动看门狗（覆盖整个加载过程）：长时间没有画面时按失败处理（自动降级或报错），不再无限转圈
         window.clearTimeout(watchdog.current);
         watchdog.current = window.setTimeout(() => {
@@ -341,6 +355,7 @@ function Player({ itemId }: { itemId: string }) {
     let alive = true;
     const video = videoRef.current!;
     subsRef.current = new SubtitleController(video, assRef.current!);
+    pgsRef.current = new PgsRenderer(video, pgsCanvasRef.current!);
     video.volume = Math.min(1, Math.max(0, volume));
 
     (async () => {
@@ -388,6 +403,7 @@ function Player({ itemId }: { itemId: string }) {
     return () => {
       alive = false;
       startToken.current++; // 作废正在进行的启动/重试
+      pgsRef.current?.destroy();
       window.removeEventListener('pagehide', onHide);
       stopSession(true);
       if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
@@ -629,7 +645,8 @@ function Player({ itemId }: { itemId: string }) {
     };
     optsRef.current = { ...o, subIdx: idx };
     if (isImage(idx) || (prev >= 0 && isImage(prev))) {
-      if (isImage(idx)) toast(t('burnInNotice'));
+      const s = streams.find((m) => m.Type === 'Subtitle' && m.Index === idx);
+      if (isImage(idx) && !(p.remux && isPgs(s?.Codec))) toast(t('burnInNotice'));
       restartWith({ subIdx: idx }); // 需要服务器烧录（或取消烧录）
     } else {
       applySubtitle(p, idx);
@@ -850,6 +867,7 @@ function Player({ itemId }: { itemId: string }) {
         webkit-playsinline="true"
       />
       <div ref={assRef} className="ass-layer" />
+      <canvas ref={pgsCanvasRef} className="pgs-layer" />
       {cueHtml && (
         <div className="vtt-layer" aria-live="off">
           <span className="subtitle-cue" dangerouslySetInnerHTML={{ __html: cueHtml }} />

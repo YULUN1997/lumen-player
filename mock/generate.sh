@@ -85,3 +85,6 @@ ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1280x720:rate=2
   -c:a:0 eac3 -b:a:0 384k -ac:a:0 6 -c:a:1 aac -b:a:1 128k -ac:a:1 2 "$OUT/mkv/hevc_eac3.mkv"
 ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1280x720:rate=30000/1001 -f lavfi -i sine=frequency=330:sample_rate=48000 -t 60 \
   -map 0:v -map 1:a -map 1:a -c:v libx264 -preset veryfast -bf 3 -g 60 -c:a:0 ac3 -b:a:0 448k -ac:a:0 6 -c:a:1 aac -ac:a:1 2 "$OUT/mkv/h264_ac3.mkv"
+# PGS 图形字幕
+node tools/gen-sup.mjs "$OUT/mkv/pgs.sup" 60 1280 720
+ffmpeg -hide_banner -loglevel error -y -i "$OUT/mkv/h264_ac3.mkv" -i "$OUT/mkv/pgs.sup" -map 0 -map 1 -c copy "$OUT/mkv/h264_ac3_pgs.mkv"

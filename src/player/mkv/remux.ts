@@ -37,6 +37,12 @@ export interface RemuxOptions {
   size?: number;
   /** Emby 的音频流序号（= MKV 轨道顺序） */
   audioOrder?: number;
+  /** 要同时读出的 PGS 字幕轨（Emby 流序号 = MKV 轨道顺序） */
+  subtitleOrder?: number;
+  /** 字幕块回调 */
+  onSubtitle?: (pts: number, data: Uint8Array, duration?: number) => void;
+  /** 重新定位读取位置时（字幕解码状态需要重置） */
+  onSubtitleReset?: () => void;
   /** 码率（bit/s），用于决定预读秒数 */
   bitrate?: number;
   onFatal: (err: Error) => void;
@@ -572,9 +578,15 @@ export class MkvRemuxer {
     this.listeners.push([type, fn]);
   }
 
+  private subTrack?: MkvTrack;
+
   private wanted(): Set<number> {
     const s = new Set<number>([this.probe.video.number]);
     if (this.audioTrack) s.add(this.audioTrack.number);
+    if (this.opts.subtitleOrder !== undefined && !this.subTrack) {
+      this.subTrack = this.info.tracks.find((t) => t.order === this.opts.subtitleOrder && t.codecId === 'S_HDMV/PGS');
+    }
+    if (this.subTrack) s.add(this.subTrack.number);
     return s;
   }
 
@@ -605,6 +617,8 @@ export class MkvRemuxer {
     this.abort = null;
     this.pumping = false;
     this.eos = false;
+    // 有图形字幕时往前多读约 10 秒：已经开始显示的字幕块可能位于更早的 Cluster 里
+    if (this.opts.subtitleOrder !== undefined && this.wanted() && this.subTrack) t = Math.max(0, t - 10);
     const c = this.cueFor(t);
     this.filePos = c.pos;
     this.lastFed = -1;
@@ -612,6 +626,7 @@ export class MkvRemuxer {
     this.reader = new ClusterReader(this.info, this.filePos, this.wanted(), c.resync);
     this.vpack?.reset();
     this.apack?.reset();
+    this.opts.onSubtitleReset?.();
     void this.pump();
   }
 
@@ -715,7 +730,9 @@ export class MkvRemuxer {
   private feed(frames: MkvFrame[]) {
     const vnum = this.probe.video.number;
     for (const f of frames) {
-      if (f.track === vnum) {
+      if (this.subTrack && f.track === this.subTrack.number) {
+        this.opts.onSubtitle?.(f.pts, f.data, f.duration);
+      } else if (f.track === vnum) {
         this.vpack!.push(f);
         this.lastFed = f.pts;
       } else if (this.apack && f.track === this.apack.mkv.number) {

@@ -20,6 +20,8 @@ export interface StreamPlan {
   remux?: boolean;
   /** 本地转封装读取原始文件的候选地址（第一个不支持 Range 时换下一个） */
   remuxUrls?: string[];
+  /** 本地转封装时同时读出的 PGS 字幕轨（Emby 流序号） */
+  subtitleOrder?: number;
   /** 本地转封装时要播放的音轨（Emby 流序号） */
   audioOrder?: number;
 }
@@ -140,6 +142,8 @@ export class StreamAttachment {
   remuxAudio: RemuxAudioResult | null = null;
   /** 服务器不支持分段读取、只能从头播放时，原本要续播的位置（秒） */
   remuxRestartedFrom = 0;
+  /** PGS 字幕接收者（本地转封装时从 MKV 里读出字幕） */
+  pgsSink: { push(pts: number, data: Uint8Array, duration?: number): void; resetDecoder(): void } | null = null;
   /** 正在挂载（尝试多种方式时 <video> 可能短暂报错，播放器应忽略） */
   attaching = false;
   private remuxStage = '';
@@ -197,6 +201,9 @@ export class StreamAttachment {
         size: plan.mediaSource.Size || probe.size,
         audioOrder,
         bitrate: plan.mediaSource.Bitrate,
+        subtitleOrder: this.pgsSink ? plan.subtitleOrder : undefined,
+        onSubtitle: (pts, data, dur) => this.pgsSink?.push(pts, data, dur),
+        onSubtitleReset: () => this.pgsSink?.resetDecoder(),
         onFatal: (e) => this.onFatal(`Remux:${e.message}`),
         log: (...a) => console.warn('[remux]', ...a),
       });

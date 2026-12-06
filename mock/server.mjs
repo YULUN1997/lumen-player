@@ -51,8 +51,8 @@ const items = {
   m5: {
     Id: 'm5', Name: '原始 MKV：H.264 + AC3', Type: 'Movie', MediaType: 'Video', ParentId: 'v-movies', ProductionYear: 2022, RunTimeTicks: 60 * TICKS,
     Genres: ['测试'], Overview: '真实的 MKV 文件（H.264 B 帧 + AC3 5.1 + AAC）。', DateCreated: '2026-12-04T00:00:00Z',
-    ImageTags: { Primary: 'p2' }, BackdropImageTags: ['b2'], container: 'mkv', file: 'mkv/h264_ac3.mkv',
-    streams: [vid('h264'), aud(1, 'ac3', 'eng', 6, true), aud(2, 'aac', 'chi', 2)],
+    ImageTags: { Primary: 'p2' }, BackdropImageTags: ['b2'], container: 'mkv', file: 'mkv/h264_ac3_pgs.mkv',
+    streams: [vid('h264'), aud(1, 'ac3', 'eng', 6, true), aud(2, 'aac', 'chi', 2), sub(3, 'pgssub', 'chi', '中文 PGS')],
   },
   s1: {
     Id: 's1', Name: '演示剧集', Type: 'Series', IsFolder: true, ParentId: 'v-tv', ProductionYear: 2024, Status: 'Continuing', CommunityRating: 8.8,
