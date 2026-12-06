@@ -73,6 +73,9 @@ function Player({ itemId }: { itemId: string }) {
   const [controls, setControls] = useState(true);
   const [sheet, setSheet] = useState<SheetKind>(null);
   const [showInfo, setShowInfo] = useState(false);
+  const [remuxDebug, setRemuxDebug] = useState('');
+  /** 本地转封装失败的原因：降级后最终仍失败时一并显示，方便排查 */
+  const remuxFailNote = useRef('');
   const [audioIdx, setAudioIdx] = useState<number | undefined>(undefined);
   const [subIdx, setSubIdx] = useState(-1);
   const [rate, setRate] = useState(1);
@@ -222,6 +225,14 @@ function Player({ itemId }: { itemId: string }) {
 
         const att = new StreamAttachment(video, (reason) => handleFatal(reason));
         attachRef.current = att;
+        // 启动看门狗（覆盖整个加载过程）：长时间没有画面时按失败处理（自动降级或报错），不再无限转圈
+        window.clearTimeout(watchdog.current);
+        watchdog.current = window.setTimeout(() => {
+          if (token !== startToken.current || video.readyState >= 2 || video.error) return;
+          const why = p.remux ? `${t('startupTimeout')} (${att.remuxDebug()})` : t('startupTimeout');
+          console.warn('[player] startup timeout', why);
+          handleFatal(why);
+        }, o.fallbackLevel === 0 ? 30_000 : 20_000);
         await att.attach(p, o.startSec);
         if (token !== startToken.current) return;
         const ra = att.remuxAudio;
@@ -234,11 +245,7 @@ function Player({ itemId }: { itemId: string }) {
             toast(ra.playing !== undefined ? t('audioSwitched', ra.skippedCodec, ra.playingCodec || '') : t('audioUnsupported', ra.skippedCodec));
           }
         }
-        // 启动看门狗：长时间没有任何画面时，按失败处理（自动降级或报错），不再无限转圈
-        window.clearTimeout(watchdog.current);
-        watchdog.current = window.setTimeout(() => {
-          if (token === startToken.current && video.readyState < 2 && !video.error) handleFatal(t('startupTimeout'));
-        }, 25_000);
+
         video.playbackRate = rate;
         applySubtitle(p, o.subIdx);
         client.reportPlaying(reportBody());
@@ -254,18 +261,28 @@ function Player({ itemId }: { itemId: string }) {
       } catch (e) {
         if (token !== startToken.current) return;
         const msg = (e as Error)?.message || '';
+        if (planRef.current?.remux) remuxFailNote.current = `本地转封装失败：${msg} · ${attachRef.current?.remuxDebug() || ''}`;
         if (o.fallbackLevel < 2 && !/NotAllowed|unauthorized/.test(msg)) {
           toast(t('retryingCompat'));
           start({ ...o, fallbackLevel: o.fallbackLevel + 1, autoplay: wasPlaying }, it);
           return;
         }
-        setErrorMsg(msg);
+        setErrorMsg([msg, remuxFailNote.current].filter(Boolean).join('\n'));
         setStatus('error');
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [client, itemId, settings, rate, stopSession, applySubtitle, reportBody, toast],
   );
+
+  // 播放信息面板打开时，每秒刷新转封装诊断
+  useEffect(() => {
+    if (!showInfo) return;
+    const tick = () => setRemuxDebug(attachRef.current?.remuxDebug() || '');
+    tick();
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [showInfo]);
 
   const startRef = useRef(start);
   startRef.current = start;
@@ -280,11 +297,12 @@ function Player({ itemId }: { itemId: string }) {
       const v = videoRef.current;
       if (!o || !it || !v) return;
       const pos = v && v.currentTime > 1 ? v.currentTime : o.startSec;
+      if (planRef.current?.remux) remuxFailNote.current = `本地转封装失败：${reason} · ${attachRef.current?.remuxDebug() || ''}`;
       if (o.fallbackLevel < 2) {
         toast(t('retryingCompat'));
         startRef.current({ ...o, startSec: pos, fallbackLevel: o.fallbackLevel + 1, autoplay: v ? !v.paused || v.currentTime < 0.5 : true }, it);
       } else {
-        setErrorMsg(reason);
+        setErrorMsg([reason, remuxFailNote.current].filter(Boolean).join('\n'));
         setStatus('error');
       }
     },
@@ -1009,6 +1027,7 @@ function Player({ itemId }: { itemId: string }) {
             return a ? streamLabel(a) : '';
           })()} />
           <InfoRow k={t('bitrate')} v={formatBitrate(ms?.Bitrate)} />
+          {plan.remux && <InfoRow k="Remux" v={remuxDebug} />}
           <InfoRow k="Engine" v={plan.remux ? 'MSE remux (MKV → fMP4)' : plan.isHls ? (caps.useNativeHls ? 'Native HLS' : 'hls.js') : 'Progressive'} />
           {plan.method !== 'DirectPlay' && <InfoRow k="Reasons" v={analyzeTranscodeUrl(plan.url).reasons.join(', ')} />}
           {videoRef.current && videoRef.current.videoWidth > 0 && (

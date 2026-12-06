@@ -43,22 +43,74 @@ export interface RemuxProbe {
   audioTracks: { track: MkvTrack; playable: boolean }[];
 }
 
+/** 已下载字节数（诊断用） */
+export const netStats = { bytes: 0, requests: 0, lastStatus: 0 };
+
+/**
+ * 读取文件的 [start, end) 字节。按流读取，读够就停：
+ * - 服务器忽略 Range、返回整个文件时不会把几十 GB 全下下来
+ * - 15 秒没有收到任何数据就中止，避免无限等待
+ */
 async function fetchRange(url: string, start: number, end: number, signal?: AbortSignal): Promise<{ data: Uint8Array; total?: number }> {
-  const res = await fetch(url, { headers: { Range: `bytes=${start}-${end - 1}` }, signal });
-  if (!res.ok) throw new RemuxError('HTTP', `HTTP ${res.status}`);
-  const buf = new Uint8Array(await res.arrayBuffer());
-  let total: number | undefined;
-  const cr = res.headers.get('Content-Range');
-  if (cr) {
-    const m = /\/(\d+)/.exec(cr);
-    if (m) total = Number(m[1]);
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort);
+  let stalled = false;
+  let timer = 0;
+  const arm = () => {
+    clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      stalled = true;
+      ctrl.abort();
+    }, 15000);
+  };
+  arm();
+  try {
+    netStats.requests++;
+    const res = await fetch(url, { headers: { Range: `bytes=${start}-${end - 1}` }, signal: ctrl.signal });
+    netStats.lastStatus = res.status;
+    if (!res.ok) throw new RemuxError('HTTP', `HTTP ${res.status}`);
+    let total: number | undefined;
+    const cr = res.headers.get('Content-Range');
+    if (cr) {
+      const m = /\/(\d+)/.exec(cr);
+      if (m) total = Number(m[1]);
+    }
+    const full = res.status === 200;
+    if (full && start > 0) {
+      ctrl.abort();
+      throw new RemuxError('NoRange', '服务器不支持按范围读取文件');
+    }
+    const want = end - start;
+    const out = new Uint8Array(want);
+    let got = 0;
+    if (res.body && 'getReader' in res.body) {
+      const reader = res.body.getReader();
+      while (got < want) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        arm();
+        const n = Math.min(value.length, want - got);
+        out.set(n === value.length ? value : value.subarray(0, n), got);
+        got += n;
+        netStats.bytes += n;
+      }
+      if (got >= want) reader.cancel().catch(() => undefined);
+    } else {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      got = Math.min(want, buf.length);
+      out.set(buf.subarray(0, got));
+      netStats.bytes += got;
+    }
+    if (full && !total) total = undefined;
+    return { data: got === want ? out : out.subarray(0, got), total };
+  } catch (e) {
+    if (stalled) throw new RemuxError('NetworkStalled', '读取文件超时');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
   }
-  if (res.status === 200) {
-    // 服务器不支持 Range：整个文件都回来了，只能截取
-    if (!total) total = buf.length;
-    return { data: buf.subarray(start, end), total };
-  }
-  return { data: buf, total };
 }
 
 function audioCodecString(t: MkvTrack): string | null {
@@ -234,7 +286,7 @@ export class AudioPacker {
 // ---------------- SourceBuffer 队列 ----------------
 
 class SbQueue {
-  private q: { data?: Uint8Array; remove?: [number, number] }[] = [];
+  private q: { data?: Uint8Array; remove?: [number, number]; init?: boolean }[] = [];
   private busy = false;
   private idleWaiters: (() => void)[] = [];
   error: Error | null = null;
@@ -245,8 +297,8 @@ class SbQueue {
     });
     sb.addEventListener('error', () => this.onError(new RemuxError('SourceBufferError')));
   }
-  append(data: Uint8Array) {
-    this.q.push({ data });
+  append(data: Uint8Array, init = false) {
+    this.q.push({ data, init });
     this.next();
   }
   remove(a: number, b: number) {
@@ -255,8 +307,9 @@ class SbQueue {
       this.next();
     }
   }
+  /** 丢弃排队中的媒体数据（初始化段保留） */
   clear() {
-    this.q = [];
+    this.q = this.q.filter((x) => x.init);
   }
   get pending() {
     return this.q.length + (this.busy ? 1 : 0);
@@ -319,6 +372,10 @@ export class MkvRemuxer {
   /** 当前播放的音轨（可能与请求的不同：请求的音轨本机不支持时自动换） */
   audioTrack?: MkvTrack;
   audioSkipped?: MkvTrack;
+  /** 当前阶段（诊断用） */
+  stage = 'init';
+  lastError = '';
+  private gapTimer = 0;
 
   constructor(private video: HTMLVideoElement, private opts: RemuxOptions) {}
 
@@ -349,6 +406,7 @@ export class MkvRemuxer {
     if ('ManagedMediaSource' in window && MS === (window as unknown as { ManagedMediaSource: MSClass }).ManagedMediaSource) {
       v.disableRemotePlayback = true;
     }
+    this.stage = 'sourceopen';
     this.objectUrl = URL.createObjectURL(ms);
     await new Promise<void>((resolve, reject) => {
       const t = setTimeout(() => reject(new RemuxError('SourceOpenTimeout')), 10000);
@@ -365,7 +423,7 @@ export class MkvRemuxer {
     this.vpack = new VideoPacker(vt, probe.video.defaultDuration || 1 / 24);
     const onErr = (e: Error) => this.fail(e);
     this.vq = new SbQueue(ms.addSourceBuffer(`video/mp4; codecs="${vt.codec}"`), onErr, () => this.makeRoom());
-    this.vq.append(initSegment(vt));
+    this.vq.append(initSegment(vt), true);
     if (audio) {
       const codec = audioCodecString(audio)!;
       this.aq = new SbQueue(ms.addSourceBuffer(`audio/mp4; codecs="${codec}"`), onErr, () => this.makeRoom());
@@ -373,6 +431,7 @@ export class MkvRemuxer {
     }
 
     // 读取 Cues（用于跳转）
+    this.stage = 'cues';
     if (this.info.cuesPosition && this.info.cuesPosition < this.size) {
       try {
         const head = await fetchRange(this.opts.url, this.info.cuesPosition, Math.min(this.size, this.info.cuesPosition + 16), undefined);
@@ -391,6 +450,8 @@ export class MkvRemuxer {
     this.on(v, 'timeupdate', () => this.pump());
     this.on(v, 'waiting', () => this.pump());
 
+    this.stage = 'streaming';
+    this.gapTimer = window.setInterval(() => this.jumpGap(), 500);
     this.startAt(startTime);
     if (startTime > 0) {
       const set = () => {
@@ -403,6 +464,52 @@ export class MkvRemuxer {
       if (v.readyState >= 1) set();
       else v.addEventListener('loadedmetadata', set, { once: true });
     }
+  }
+
+  /** Safari 遇到缓冲区开头的小空隙会一直等待；这里像 hls.js 一样跳过去 */
+  private jumpGap() {
+    const v = this.video;
+    if (v.paused && v.readyState >= 3) return;
+    if (v.seeking && v.readyState >= 2) return;
+    const t = v.currentTime;
+    const b = v.buffered;
+    for (let i = 0; i < b.length; i++) {
+      if (b.start(i) <= t && b.end(i) > t + 0.2) return; // 当前位置有数据
+    }
+    for (let i = 0; i < b.length; i++) {
+      const s = b.start(i);
+      if (s > t && s - t < 3 && b.end(i) - s > 0.5) {
+        this.opts.log?.('jump gap', t, '→', s);
+        v.currentTime = s + 0.05;
+        return;
+      }
+    }
+  }
+
+  /** 诊断信息：阶段、已下载、缓冲区、readyState */
+  debug(): string {
+    const r = (sb?: SourceBuffer) => {
+      if (!sb) return '-';
+      try {
+        const b = sb.buffered;
+        const parts: string[] = [];
+        for (let i = 0; i < b.length; i++) parts.push(`${b.start(i).toFixed(1)}-${b.end(i).toFixed(1)}`);
+        return parts.join(',') || '空';
+      } catch {
+        return '?';
+      }
+    };
+    const v = this.video;
+    return [
+      this.stage,
+      `已下载 ${(netStats.bytes / 1048576).toFixed(1)}MB/${netStats.requests}次 HTTP${netStats.lastStatus}`,
+      `视频 ${this.vpack?.track.codec || ''} [${r(this.vq?.sb)}] 队列${this.vq?.pending ?? 0}`,
+      `音频 ${this.apack?.track?.codec || this.audioTrack?.codecId || '无'} [${r(this.aq?.sb)}] 队列${this.aq?.pending ?? 0}`,
+      `t=${v.currentTime.toFixed(1)} rs=${v.readyState} ns=${v.networkState} ms=${this.ms?.readyState || '-'}`,
+      this.lastError && `错误 ${this.lastError}`,
+    ]
+      .filter(Boolean)
+      .join(' · ');
   }
 
   private on(t: EventTarget, type: string, fn: EventListener) {
@@ -523,7 +630,7 @@ export class MkvRemuxer {
       } else if (this.apack && f.track === this.apack.mkv.number) {
         try {
           const r = this.apack.push(f);
-          if (r.init) this.aq!.append(r.init);
+          if (r.init) this.aq!.append(r.init, true);
           if (r.seg) this.aq!.append(r.seg);
         } catch (e) {
           if (e instanceof UnsupportedCodecError) {
@@ -557,6 +664,7 @@ export class MkvRemuxer {
     await Promise.all([this.vq?.idle(), this.aq?.idle()]);
     if (gen !== this.gen || this.destroyed) return;
     this.eos = true;
+    this.stage = 'ended';
     try {
       if (this.ms?.readyState === 'open') this.ms.endOfStream();
     } catch {
@@ -566,6 +674,7 @@ export class MkvRemuxer {
 
   private fail(e: Error) {
     if (this.destroyed) return;
+    this.lastError = e.message;
     this.opts.log?.('remux fatal', e);
     this.opts.onFatal(e);
   }
@@ -573,6 +682,7 @@ export class MkvRemuxer {
   destroy() {
     this.destroyed = true;
     this.gen++;
+    clearInterval(this.gapTimer);
     this.abort?.abort();
     for (const [type, fn] of this.listeners) this.video.removeEventListener(type, fn);
     this.listeners = [];

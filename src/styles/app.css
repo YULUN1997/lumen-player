@@ -2155,6 +2155,9 @@ h3 {
   color: var(--text-3);
   max-width: 90vw;
   word-break: break-all;
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .row-actions {

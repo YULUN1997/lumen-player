@@ -244,6 +244,9 @@ const server = http.createServer(async (req, res) => {
   }
   if ((m = p.match(/^\/Videos\/([^/]+)\/stream\.mkv$/i)) && items[m[1]]?.file) {
     events.push({ type: 'rawRange', id: m[1], range: req.headers.range || '' });
+    // 测试用：MOCK_RAW=stall 模拟卡住，MOCK_RAW=norange 模拟不支持 Range
+    if (process.env.MOCK_RAW === 'stall') return;
+    if (process.env.MOCK_RAW === 'norange') delete req.headers.range;
     return sendFile(req, res, path.join(ROOT, items[m[1]].file), 'video/x-matroska');
   }
   if ((m = p.match(/^\/Videos\/([^/]+)\/stream\.(\w+)$/i))) return sendFile(req, res, path.join(ROOT, 'src', `${m[1]}.mp4`), 'video/mp4');

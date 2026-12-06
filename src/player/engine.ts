@@ -132,6 +132,11 @@ export class StreamAttachment {
   private hls: HlsType | null = null;
   private remuxer: import('./mkv/remux').MkvRemuxer | null = null;
   remuxAudio: RemuxAudioResult | null = null;
+  private remuxStage = '';
+  /** 本地转封装的诊断信息 */
+  remuxDebug(): string {
+    return this.remuxer ? this.remuxer.debug() : this.remuxStage;
+  }
   private Hls: HlsCtor | null = null;
   private destroyed = false;
   private networkRetries = 0;
@@ -156,10 +161,13 @@ export class StreamAttachment {
     };
 
     if (plan.remux) {
+      this.remuxStage = 'loading';
       const m = await loadRemux();
       if (this.destroyed) return;
       const audioOrder = plan.audioOrder;
+      this.remuxStage = 'probe（读取文件头）';
       const probe = await m.probeMkv(plan.url, audioOrder);
+      this.remuxStage = `probe ok: ${probe.videoCodec}`;
       if (this.destroyed) return;
       const r = new m.MkvRemuxer(v, {
         url: plan.url,
