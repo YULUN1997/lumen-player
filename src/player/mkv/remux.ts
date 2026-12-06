@@ -130,6 +130,23 @@ export function audioPlayable(t: MkvTrack): boolean {
   return !!MS && !!codec && !t.unsupportedEncoding && MS.isTypeSupported(`audio/mp4; codecs="${codec}"`);
 }
 
+/** 本机 MSE 能力摘要（诊断用） */
+export function mseSummary(videoCodec?: string): string {
+  const w = window as unknown as { ManagedMediaSource?: MSClass; MediaSource?: MSClass };
+  const MS = getMediaSourceClass();
+  const yn = (t: string) => (MS ? (MS.isTypeSupported(t) ? '✓' : '✗') : '?');
+  return [
+    `MMS=${w.ManagedMediaSource ? '✓' : '✗'} MSE=${w.MediaSource ? '✓' : '✗'}`,
+    videoCodec && `${videoCodec}=${yn(`video/mp4; codecs="${videoCodec}"`)}`,
+    `hvc1=${yn('video/mp4; codecs="hvc1.2.4.L153.B0"')}`,
+    `dvh1=${yn('video/mp4; codecs="dvh1.05.06"')}`,
+    `ec-3=${yn('audio/mp4; codecs="ec-3"')}`,
+    `ac-3=${yn('audio/mp4; codecs="ac-3"')}`,
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
 /** 读取 MKV 头部并检查本机能否播放其中的视频轨 */
 export async function probeMkv(url: string, audioOrder?: number, signal?: AbortSignal): Promise<RemuxProbe & { size?: number }> {
   const MS = getMediaSourceClass();
@@ -138,11 +155,23 @@ export async function probeMkv(url: string, audioOrder?: number, signal?: AbortS
   let head: Uint8Array = new Uint8Array(0);
   let size: number | undefined;
   let info: MkvInfo | null = null;
-  for (let attempt = 0; attempt < 4 && !info; attempt++) {
-    const r = await fetchRange(url, 0, want, signal);
+  for (let attempt = 0; attempt < 5 && !info; attempt++) {
+    let r: { data: Uint8Array; total?: number };
+    try {
+      r = await fetchRange(url, 0, want, signal);
+    } catch (e) {
+      const err = e as Error;
+      // Safari 的跨域/网络错误只有 “Load failed” 这类笼统信息，加上上下文
+      throw new RemuxError('Fetch', `读取文件失败（${err.name}: ${err.message}）`);
+    }
     head = r.data;
     size = r.total ?? size;
-    const p = parseHeader(head, 0);
+    let p: ReturnType<typeof parseHeader>;
+    try {
+      p = parseHeader(head, 0);
+    } catch (e) {
+      throw new RemuxError('Header', `MKV 头解析失败：${(e as Error).message}`);
+    }
     if ('need' in p) want = Math.max(p.need + 64 * 1024, want * 2);
     else info = p;
   }
@@ -153,9 +182,11 @@ export async function probeMkv(url: string, audioOrder?: number, signal?: AbortS
   try {
     mp4v = makeTrack(video, 1);
   } catch (e) {
-    throw new RemuxError('VideoCodec', e instanceof Error ? e.message : String(e));
+    throw new RemuxError('VideoCodec', `无法识别视频参数 ${video.codecId}: ${e instanceof Error ? e.message : String(e)}`);
   }
-  if (!MS.isTypeSupported(`video/mp4; codecs="${mp4v.codec}"`)) throw new RemuxError('VideoCodec', mp4v.codec);
+  if (!MS.isTypeSupported(`video/mp4; codecs="${mp4v.codec}"`)) {
+    throw new RemuxError('VideoCodec', `本浏览器不支持此视频格式 ${mp4v.label}（${mp4v.codec}）`);
+  }
   const audioTracks = info.tracks.filter((t) => t.type === 'audio').map((track) => ({ track, playable: audioPlayable(track) }));
   let audio = audioTracks.find((a) => a.track.order === audioOrder)?.track;
   if (audioOrder === undefined || !audio) audio = audioTracks[0]?.track;

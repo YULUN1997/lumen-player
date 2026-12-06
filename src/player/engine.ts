@@ -166,7 +166,12 @@ export class StreamAttachment {
       if (this.destroyed) return;
       const audioOrder = plan.audioOrder;
       this.remuxStage = 'probe（读取文件头）';
-      const probe = await m.probeMkv(plan.url, audioOrder);
+      let probe: Awaited<ReturnType<RemuxModule['probeMkv']>>;
+      try {
+        probe = await m.probeMkv(plan.url, audioOrder);
+      } catch (e) {
+        throw new Error(`${(e as Error).message} [${m.mseSummary()}]`);
+      }
       this.remuxStage = `probe ok: ${probe.videoCodec}`;
       if (this.destroyed) return;
       const r = new m.MkvRemuxer(v, {
@@ -178,7 +183,11 @@ export class StreamAttachment {
         log: (...a) => console.warn('[remux]', ...a),
       });
       this.remuxer = r;
-      await r.open(probe, startTime);
+      try {
+        await r.open(probe, startTime);
+      } catch (e) {
+        throw new Error(`${(e as Error).message} [${r.debug()} · ${m.mseSummary(probe.videoCodec)}]`);
+      }
       const codecName = (id?: string) => (id || '').replace(/^A_/, '').replace('EAC3', 'EAC3').split('/')[0];
       this.remuxAudio = {
         playing: r.audioTrack?.order,

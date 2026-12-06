@@ -26,7 +26,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const toast = useCallback((msg: string) => {
     const id = ++toastId.current;
     setToasts((l) => [...l.slice(-2), { id, msg }]);
-    setTimeout(() => setToasts((l) => l.filter((x) => x.id !== id)), 3200);
+    setTimeout(() => setToasts((l) => l.filter((x) => x.id !== id)), msg.length > 40 ? 8000 : 3200);
   }, []);
 
   const signIn = useCallback((_c: EmbyClient, s: Session) => {

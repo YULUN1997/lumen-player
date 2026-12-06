@@ -223,7 +223,10 @@ export function parseHeader(buf: Uint8Array, fileOffset = 0): MkvInfo | { need: 
 
   while (pos < buf.length) {
     const h = readElementHeader(buf, pos);
-    if (!h) return { need: pos + 64 };
+    if (!h) {
+      if (gotInfo && gotTracks) break; // 已经拿到需要的信息，剩下的交给 ClusterReader 跳过
+      return { need: pos + 64 };
+    }
     if (h.id === ID.Cluster) {
       info.firstClusterPosition = fileOffset + pos;
       break;

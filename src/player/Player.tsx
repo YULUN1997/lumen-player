@@ -261,9 +261,12 @@ function Player({ itemId }: { itemId: string }) {
       } catch (e) {
         if (token !== startToken.current) return;
         const msg = (e as Error)?.message || '';
-        if (planRef.current?.remux) remuxFailNote.current = `本地转封装失败：${msg} · ${attachRef.current?.remuxDebug() || ''}`;
+        if (planRef.current?.remux) {
+          remuxFailNote.current = `本地转封装失败：${msg} · ${attachRef.current?.remuxDebug() || ''}`;
+          console.warn('[player]', remuxFailNote.current);
+        }
         if (o.fallbackLevel < 2 && !/NotAllowed|unauthorized/.test(msg)) {
-          toast(t('retryingCompat'));
+          toast(o.fallbackLevel === 0 && remuxFailNote.current ? `${t('retryingCompat')}\n${msg}` : t('retryingCompat'));
           start({ ...o, fallbackLevel: o.fallbackLevel + 1, autoplay: wasPlaying }, it);
           return;
         }
@@ -1028,6 +1031,7 @@ function Player({ itemId }: { itemId: string }) {
           })()} />
           <InfoRow k={t('bitrate')} v={formatBitrate(ms?.Bitrate)} />
           {plan.remux && <InfoRow k="Remux" v={remuxDebug} />}
+          {!plan.remux && remuxFailNote.current && <InfoRow k={t('remuxFailed')} v={remuxFailNote.current} />}
           <InfoRow k="Engine" v={plan.remux ? 'MSE remux (MKV → fMP4)' : plan.isHls ? (caps.useNativeHls ? 'Native HLS' : 'hls.js') : 'Progressive'} />
           {plan.method !== 'DirectPlay' && <InfoRow k="Reasons" v={analyzeTranscodeUrl(plan.url).reasons.join(', ')} />}
           {videoRef.current && videoRef.current.videoWidth > 0 && (
