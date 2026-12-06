@@ -1,3 +1,4 @@
+import appIcon from '../assets/icon.svg';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { ApiError, EmbyClient, probeServer } from '../api/emby';
 import type { PublicSystemInfo, UserDto } from '../api/types';
@@ -84,7 +85,7 @@ export default function Login() {
       <div className="login-bg" />
       <div className="login-card">
         <div className="login-brand">
-          <img src="./icons/icon.svg" alt="" width={56} height={56} />
+          <img src={appIcon} alt="" width={56} height={56} />
           <h1>Lumen</h1>
           <p>{t('appTagline')}</p>
         </div>

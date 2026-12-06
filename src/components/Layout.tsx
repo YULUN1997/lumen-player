@@ -1,3 +1,4 @@
+import appIcon from '../assets/icon.svg';
 import { useEffect, useLayoutEffect, useRef } from 'react';
 import { NavLink, Outlet, useLocation, useNavigationType } from 'react-router-dom';
 import { useApp, useAsync, useClient } from '../lib/context';
@@ -72,7 +73,7 @@ export function Layout() {
       <ScrollManager />
       <aside className="sidebar">
         <div className="brand">
-          <img src="./icons/icon.svg" alt="" width={30} height={30} />
+          <img src={appIcon} alt="" width={30} height={30} />
           <span>Lumen</span>
         </div>
         <nav>

@@ -73,6 +73,21 @@ docker compose up -d --build
 - **HTTPS 页面不能访问 HTTP 的 Emby**：浏览器会拦截这种混合内容请求。所以要么给 Emby 配上 HTTPS，要么用 HTTP 打开本应用（局域网可行）。
 - Emby 默认允许跨域访问，一般不需要额外配置。
 
+### 方式三：单个 HTML 文件
+
+```bash
+npm run build:single   # 输出 dist-single/lumen.html
+```
+
+所有代码、样式、图标都在这一个文件里（约 900 KB，gzip 后约 370 KB），不依赖任何其他文件：
+- 放到任意网站（NAS 的 Web 目录、对象存储、GitHub Pages 等）就能用
+- 在电脑上双击直接用浏览器打开也能用
+
+和方式一、二的区别：
+- 没有 Service Worker，不能离线打开
+- 想修改默认服务器地址，需要编辑文件开头的 `window.LUMEN_CONFIG`
+- iPad / iPhone 上不能从“文件” App 直接打开本地 HTML（只会预览，不会运行），需要放到网站上用 Safari 访问
+
 ### 部署配置
 
 修改 `dist/config.js` 后无需重新构建：
