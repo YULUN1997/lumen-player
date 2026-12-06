@@ -437,6 +437,8 @@ export class ClusterReader {
     private info: MkvInfo,
     startOffset: number,
     private wanted: Set<number>,
+    /** 起点不一定在 Cluster 边界上（按码率估算的位置）：先找到下一个 Cluster 再开始解析 */
+    private resync = false,
   ) {
     this.bufOffset = startOffset;
     for (const t of info.tracks) this.tracks.set(t.number, t);
@@ -465,6 +467,17 @@ export class ClusterReader {
     const frames: MkvFrame[] = [];
     let pos = 0;
     const buf = this.buf;
+    if (this.resync) {
+      const at = findValidCluster(buf, 0);
+      if (at < 0) {
+        const keep = Math.min(buf.length, 16);
+        this.bufOffset += buf.length - keep;
+        this.buf = buf.slice(buf.length - keep);
+        return frames;
+      }
+      this.resync = false;
+      pos = at;
+    }
     while (pos < buf.length) {
       // BlockGroup 结束
       if (this.group && this.bufOffset + pos >= this.groupEnd) this.finishGroup(frames);
@@ -604,6 +617,18 @@ export class ClusterReader {
       off += s;
     });
   }
+}
+
+/** 找一个可信的 Cluster：ID 之后是合法的大小，再之后是 Timecode(0xE7) 或 CRC-32(0xBF) */
+function findValidCluster(buf: Uint8Array, from: number): number {
+  for (let i = findCluster(buf, from); i >= 0; i = findCluster(buf, i + 1)) {
+    const size = readVint(buf, i + 4);
+    if (!size) return -1; // 数据不够，等下一块
+    const next = buf[i + 4 + size.length];
+    if (next === undefined) return -1;
+    if (next === 0xe7 || next === 0xbf) return i;
+  }
+  return -1;
 }
 
 function findCluster(buf: Uint8Array, from: number): number {

@@ -33,16 +33,18 @@ export function isMatroska(container?: string) {
 export function remuxPlan(client: EmbyClient, itemId: string, info: PlaybackInfoResponse, preferredSourceId?: string): StreamPlan | null {
   const ms = info.MediaSources.find((m) => m.Id === preferredSourceId) || info.MediaSources[0];
   if (!ms || !isMatroska(ms.Container) || ms.Protocol === 'Http' || ms.IsRemote) return null;
-  const url = client.url(`/Videos/${itemId}/stream.mkv`, {
-    Static: true,
-    MediaSourceId: ms.Id,
-    PlaySessionId: info.PlaySessionId,
-    DeviceId: client.deviceId,
-    api_key: client.accessToken,
-  });
-  // 备用：下载接口（部分服务器 / 反向代理只对它支持 Range）
-  const download = client.url(`/Items/${itemId}/Download`, { MediaSourceId: ms.Id, api_key: client.accessToken });
-  return { url, isHls: false, method: 'DirectPlay', mediaSource: ms, playSessionId: info.PlaySessionId, remux: true, remuxUrls: [url, download] };
+  // 依次尝试，直到找到支持 Range（分段读取）的地址：
+  // 1. 不带播放会话参数的静态文件（带会话参数时，部分 Emby 版本会按“串流会话”输出，不支持 Range）
+  // 2. 带会话参数的静态文件  3. 无扩展名的静态文件  4. 原始文件  5. 下载接口（需要下载权限）
+  const key = client.accessToken;
+  const urls = [
+    client.url(`/Videos/${itemId}/stream.mkv`, { Static: true, MediaSourceId: ms.Id, api_key: key }),
+    client.url(`/Videos/${itemId}/stream.mkv`, { Static: true, MediaSourceId: ms.Id, PlaySessionId: info.PlaySessionId, DeviceId: client.deviceId, api_key: key }),
+    client.url(`/Videos/${itemId}/stream`, { Static: true, MediaSourceId: ms.Id, api_key: key }),
+    client.url(`/Items/${itemId}/File`, { api_key: key }),
+    client.url(`/Items/${itemId}/Download`, { MediaSourceId: ms.Id, api_key: key }),
+  ];
+  return { url: urls[1], isHls: false, method: 'DirectPlay', mediaSource: ms, playSessionId: info.PlaySessionId, remux: true, remuxUrls: urls };
 }
 
 /**
@@ -136,6 +138,8 @@ export class StreamAttachment {
   private hls: HlsType | null = null;
   private remuxer: import('./mkv/remux').MkvRemuxer | null = null;
   remuxAudio: RemuxAudioResult | null = null;
+  /** 服务器不支持分段读取、只能从头播放时，原本要续播的位置（秒） */
+  remuxRestartedFrom = 0;
   /** 正在挂载（尝试多种方式时 <video> 可能短暂报错，播放器应忽略） */
   attaching = false;
   private remuxStage = '';
@@ -203,6 +207,7 @@ export class StreamAttachment {
         throw new Error(`${(e as Error).message} [${r.debug()} · ${m.mseSummary(probe.videoCodec)}]`);
       }
       const codecName = (id?: string) => (id || '').replace(/^A_/, '').replace('EAC3', 'EAC3').split('/')[0];
+      this.remuxRestartedFrom = r.restartedFromZero;
       this.remuxAudio = {
         playing: r.audioTrack?.order,
         playingCodec: codecName(r.audioTrack?.codecId),

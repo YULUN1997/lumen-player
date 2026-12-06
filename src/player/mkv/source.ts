@@ -113,11 +113,13 @@ class LinearSource implements ByteSource {
   private left: Uint8Array = new Uint8Array(0); // 已经从网络读到、尚未交付的数据（位于 offset）
   private head = new Uint8Array(0);
   private busy: Promise<unknown> = Promise.resolve();
+  private readGen = 0;
   constructor(readonly url: string) {}
 
   read(start: number, end: number): Promise<Uint8Array> {
-    // 串行执行，避免并发读同一个流
-    const p = this.busy.then(() => this.doRead(start, end));
+    // 串行执行，避免并发读同一个流；新的读取会让还在跳过数据的旧读取尽快放弃
+    const g = ++this.readGen;
+    const p = this.busy.then(() => this.doRead(start, end, g));
     this.busy = p.catch(() => undefined);
     return p;
   }
@@ -174,7 +176,8 @@ class LinearSource implements ByteSource {
     }
   }
 
-  private async doRead(start: number, end: number): Promise<Uint8Array> {
+  private async doRead(start: number, end: number, g: number): Promise<Uint8Array> {
+    if (g !== this.readGen) throw new SourceError('Superseded');
     if (end <= this.head.length) return this.head.slice(start, end);
     const out = new Uint8Array(end - start);
     let got = 0;
@@ -191,6 +194,7 @@ class LinearSource implements ByteSource {
       }
     }
     while (got < out.length) {
+      if (g !== this.readGen) throw new SourceError('Superseded');
       const c = await this.pull();
       if (!c) break;
       const cStart = this.offset;

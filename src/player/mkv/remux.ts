@@ -331,6 +331,8 @@ export class MkvRemuxer {
   private eos = false;
   private info!: MkvInfo;
   private src!: ByteSource;
+  /** 因为不能分段读取而放弃的续播位置（秒） */
+  restartedFromZero = 0;
   /** MediaSource 的挂载方式（诊断用） */
   attachMode = '';
   private probe!: RemuxProbe & { size?: number };
@@ -406,6 +408,11 @@ export class MkvRemuxer {
 
     this.stage = 'streaming';
     this.gapTimer = window.setInterval(() => this.jumpGap(), 500);
+    // 服务器不支持分段读取时，续播到很靠后的位置需要先下载前面所有内容：改为从头播放
+    if (!this.src.seekable && startTime > 60) {
+      this.restartedFromZero = startTime;
+      startTime = 0;
+    }
     this.startAt(startTime);
     if (startTime > 0) {
       const set = () => {
@@ -550,14 +557,22 @@ export class MkvRemuxer {
     return s;
   }
 
-  private cueFor(t: number): number {
+  /** 跳转目标对应的文件位置；没有 Cues 时按平均码率估算（需要重新对齐到 Cluster） */
+  private cueFor(t: number): { pos: number; resync: boolean } {
     const first = this.info.firstClusterPosition ?? this.info.segmentDataStart;
-    let pos = first;
-    for (const c of this.cues) {
-      if (c.time <= t + 0.001) pos = c.position;
-      else break;
+    if (this.cues.length) {
+      let pos = first;
+      for (const c of this.cues) {
+        if (c.time <= t + 0.001) pos = c.position;
+        else break;
+      }
+      return { pos, resync: false };
     }
-    return pos;
+    if (t < 5 || !(this.info.duration > 0) || !this.size) return { pos: first, resync: false };
+    // 往前多留一点（约 8 秒 + 2 MB），保证能落在目标之前的关键帧上
+    const bytesPerSec = (this.size - first) / this.info.duration;
+    const est = first + bytesPerSec * Math.max(0, t - 8) - 2 * 1024 * 1024;
+    return { pos: Math.max(first, Math.floor(est)), resync: est > first };
   }
 
   private startAt(t: number) {
@@ -566,10 +581,11 @@ export class MkvRemuxer {
     this.abort = null;
     this.pumping = false;
     this.eos = false;
-    this.filePos = this.cueFor(t);
+    const c = this.cueFor(t);
+    this.filePos = c.pos;
     this.lastFed = -1;
     this.target = t;
-    this.reader = new ClusterReader(this.info, this.filePos, this.wanted());
+    this.reader = new ClusterReader(this.info, this.filePos, this.wanted(), c.resync);
     this.vpack?.reset();
     this.apack?.reset();
     void this.pump();

@@ -235,6 +235,10 @@ function Player({ itemId }: { itemId: string }) {
         }, o.fallbackLevel === 0 ? 30_000 : 20_000);
         await att.attach(p, o.startSec);
         if (token !== startToken.current) return;
+        if (att.remuxRestartedFrom > 0) {
+          toast(t('noRangeFromStart', formatClock(att.remuxRestartedFrom)));
+          optsRef.current = { ...(optsRef.current as StartOpts), startSec: 0 };
+        }
         const ra = att.remuxAudio;
         if (ra) {
           if (ra.playing !== undefined && ra.playing !== optsRef.current?.audioIdx) {
