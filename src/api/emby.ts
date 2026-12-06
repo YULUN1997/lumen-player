@@ -13,7 +13,7 @@ import { storage, type Session } from '../lib/storage';
 import { deviceName } from '../lib/platform';
 
 export const APP_NAME = 'Lumen';
-export const APP_VERSION = '1.3.0';
+export const APP_VERSION = '1.3.1';
 
 export class ApiError extends Error {
   status: number;
@@ -30,8 +30,23 @@ export const LIST_FIELDS =
   'PrimaryImageAspectRatio,ProductionYear,PremiereDate,EndDate,Status,CommunityRating,OfficialRating,RunTimeTicks,ChildCount,RecursiveItemCount,BasicSyncInfo';
 
 /** 把用户输入的服务器地址规范化，返回候选地址列表（按尝试顺序） */
+/**
+ * 整理用户输入的地址：手机中文输入法常常打出全角符号（“：”“。”“．”“／”），
+ * 看起来一样但无法连接；这里统一换成半角，并去掉空白和不可见字符
+ */
+export function normalizeAddress(input: string): string {
+  let s = (input || '').normalize('NFKC');
+  s = s
+    .replace(/[\u3002\uff61\u3001\uff0c,]/g, '.') // 。｡、，,
+    .replace(/[\u200b-\u200f\u2060\ufeff\s]/g, '')
+    .replace(/[.。]+$/, '');
+  // 协议名大小写、少写冒号或斜杠
+  s = s.replace(/^(https?)[:]?\/{0,2}(?=[^/])/i, (_m, p: string) => `${p.toLowerCase()}://`);
+  return s;
+}
+
 export function candidateServerUrls(input: string): string[] {
-  let s = input.trim().replace(/\s+/g, '');
+  let s = normalizeAddress(input);
   if (!s) return [];
   s = s.replace(/\/+$/, '').replace(/\/(emby|web\/index\.html.*|web)$/i, '').replace(/\/+$/, '');
   if (/^https?:\/\//i.test(s)) return [s];
@@ -54,28 +69,59 @@ async function fetchWithTimeout(url: string, init: RequestInit = {}, ms = 15000)
   }
 }
 
-/** 探测服务器，返回可用的地址和公开信息 */
+/** 连接失败：附带每个尝试过的地址和失败原因，方便排查 */
+export class ProbeError extends Error {
+  constructor(
+    message: string,
+    public attempts: { url: string; reason: string }[],
+  ) {
+    super(message);
+  }
+}
+
+/** 探测服务器，返回可用的地址和公开信息（各候选地址同时尝试） */
 export async function probeServer(input: string): Promise<{ url: string; info: PublicSystemInfo }> {
   const candidates = candidateServerUrls(input);
   if (!candidates.length) throw new Error('empty');
-  let lastErr: unknown = null;
-  for (const url of candidates) {
-    if (typeof location !== 'undefined' && location.protocol === 'https:' && url.startsWith('http:')) {
-      lastErr = new Error('mixed-content');
-      continue;
+  const pageIsHttps = typeof location !== 'undefined' && location.protocol === 'https:';
+  const attempts: { url: string; reason: string }[] = candidates.map((url) => ({ url, reason: '' }));
+  const tryOne = async (url: string, i: number): Promise<{ url: string; info: PublicSystemInfo }> => {
+    if (pageIsHttps && url.startsWith('http:')) {
+      attempts[i].reason = 'mixed-content';
+      throw new Error('mixed-content');
     }
+    const t0 = performance.now();
     try {
       const res = await fetchWithTimeout(`${url}/emby/System/Info/Public`, {}, 8000);
       if (res.ok) {
-        const info = (await res.json()) as PublicSystemInfo;
+        const info = (await res.json().catch(() => null)) as PublicSystemInfo | null;
         if (info && info.Id) return { url, info };
+        attempts[i].reason = 'not-emby';
+        throw new Error('not-emby');
       }
-      lastErr = new Error(`HTTP ${res.status}`);
+      attempts[i].reason = `HTTP ${res.status}`;
+      throw new Error(attempts[i].reason);
     } catch (e) {
-      lastErr = e;
+      if (!attempts[i].reason) {
+        const name = (e as Error)?.name;
+        attempts[i].reason = name === 'AbortError' ? 'timeout' : performance.now() - t0 < 300 ? 'refused' : 'network';
+      }
+      throw e;
+    }
+  };
+  // 按顺序优先：前面的地址成功就用前面的；全部失败才报错
+  const results = candidates.map((u, i) => tryOne(u, i));
+  for (const r of results) r.catch(() => undefined);
+  for (let i = 0; i < results.length; i++) {
+    try {
+      return await results[i];
+    } catch {
+      /* 看下一个 */
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error('unreachable');
+  const onlyMixed = attempts.every((a) => a.reason === 'mixed-content' || a.url.startsWith('https:'))
+    && attempts.some((a) => a.reason === 'mixed-content');
+  throw new ProbeError(onlyMixed ? 'mixed-content' : 'unreachable', attempts);
 }
 
 type Listener = () => void;

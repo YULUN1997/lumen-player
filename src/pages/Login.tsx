@@ -1,6 +1,6 @@
 import appIcon from '../assets/icon.svg';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ApiError, EmbyClient, probeServer } from '../api/emby';
+import { ApiError, EmbyClient, ProbeError, probeServer } from '../api/emby';
 import type { PublicSystemInfo, UserDto } from '../api/types';
 import { Img } from '../components/Cards';
 import { Icon } from '../components/Icon';
@@ -39,7 +39,18 @@ export default function Login() {
       setUsers(list);
       setStep(list.length ? 'users' : 'password');
     } catch (err) {
-      setError((err as Error)?.message === 'mixed-content' ? t('errMixed') : t('errUnreachable'));
+      const msg = (err as Error)?.message === 'mixed-content' ? t('errMixed') : t('errUnreachable');
+      if (err instanceof ProbeError) {
+        const why: Record<string, string> = {
+          timeout: t('probeTimeout'),
+          refused: t('probeRefused'),
+          network: t('probeNetwork'),
+          'mixed-content': t('probeMixed'),
+          'not-emby': t('probeNotEmby'),
+        };
+        const lines = err.attempts.map((a) => `${a.url} → ${why[a.reason] || a.reason}`);
+        setError(`${msg}\n${lines.join('\n')}\n${t('probePage')}: ${location.protocol.replace(':', '')}`);
+      } else setError(msg);
     } finally {
       setBusy(false);
     }
@@ -91,7 +102,7 @@ export default function Login() {
         </div>
 
         {step === 'server' && (
-          <form onSubmit={connect} className="form">
+          <form onSubmit={connect} className="form" noValidate>
             <h2>{t('connectTitle')}</h2>
             <label className="field">
               <span>{t('serverAddress')}</span>

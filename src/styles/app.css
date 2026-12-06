@@ -1430,6 +1430,8 @@ h3 {
 }
 
 .form-error {
+  white-space: pre-line;
+  word-break: break-all;
   color: #ff8a8d;
   font-size: 14px;
   background: rgba(255, 90, 95, 0.12);
