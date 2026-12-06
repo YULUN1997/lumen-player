@@ -18,6 +18,8 @@ export interface StreamPlan {
   audioTranscoded?: boolean;
   /** 在浏览器里把 MKV 转封装为 MP4（MSE） */
   remux?: boolean;
+  /** 本地转封装读取原始文件的候选地址（第一个不支持 Range 时换下一个） */
+  remuxUrls?: string[];
   /** 本地转封装时要播放的音轨（Emby 流序号） */
   audioOrder?: number;
 }
@@ -38,7 +40,9 @@ export function remuxPlan(client: EmbyClient, itemId: string, info: PlaybackInfo
     DeviceId: client.deviceId,
     api_key: client.accessToken,
   });
-  return { url, isHls: false, method: 'DirectPlay', mediaSource: ms, playSessionId: info.PlaySessionId, remux: true };
+  // 备用：下载接口（部分服务器 / 反向代理只对它支持 Range）
+  const download = client.url(`/Items/${itemId}/Download`, { MediaSourceId: ms.Id, api_key: client.accessToken });
+  return { url, isHls: false, method: 'DirectPlay', mediaSource: ms, playSessionId: info.PlaySessionId, remux: true, remuxUrls: [url, download] };
 }
 
 /**
@@ -132,6 +136,8 @@ export class StreamAttachment {
   private hls: HlsType | null = null;
   private remuxer: import('./mkv/remux').MkvRemuxer | null = null;
   remuxAudio: RemuxAudioResult | null = null;
+  /** 正在挂载（尝试多种方式时 <video> 可能短暂报错，播放器应忽略） */
+  attaching = false;
   private remuxStage = '';
   /** 本地转封装的诊断信息 */
   remuxDebug(): string {
@@ -148,6 +154,15 @@ export class StreamAttachment {
   ) {}
 
   async attach(plan: StreamPlan, startTime: number): Promise<void> {
+    this.attaching = true;
+    try {
+      await this.attachInner(plan, startTime);
+    } finally {
+      this.attaching = false;
+    }
+  }
+
+  private async attachInner(plan: StreamPlan, startTime: number): Promise<void> {
     const caps = detectCapabilities();
     const v = this.video;
     const seekOnReady = () => {
@@ -168,14 +183,13 @@ export class StreamAttachment {
       this.remuxStage = 'probe（读取文件头）';
       let probe: Awaited<ReturnType<RemuxModule['probeMkv']>>;
       try {
-        probe = await m.probeMkv(plan.url, audioOrder);
+        probe = await m.probeMkv(plan.remuxUrls || [plan.url], audioOrder);
       } catch (e) {
         throw new Error(`${(e as Error).message} [${m.mseSummary()}]`);
       }
       this.remuxStage = `probe ok: ${probe.videoCodec}`;
       if (this.destroyed) return;
       const r = new m.MkvRemuxer(v, {
-        url: plan.url,
         size: plan.mediaSource.Size || probe.size,
         audioOrder,
         bitrate: plan.mediaSource.Bitrate,

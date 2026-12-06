@@ -2,6 +2,7 @@
 // 不需要转码，也不需要服务器转封装。视频/音频数据原样保留（无损）。
 
 import { ClusterReader, parseCues, parseHeader, readElementHeader, type CuePoint, type MkvFrame, type MkvInfo, type MkvTrack } from './matroska';
+import { netStats, openSource, type ByteSource } from './source';
 import { UnsupportedCodecError, initSegment, makeTrack, mediaSegment, type Mp4Sample, type Mp4Track } from './mp4';
 
 type MSClass = typeof MediaSource;
@@ -22,7 +23,6 @@ export class RemuxError extends Error {
 }
 
 export interface RemuxOptions {
-  url: string;
   /** 文件大小（MediaSource.Size），未知时从响应头读取 */
   size?: number;
   /** Emby 的音频流序号（= MKV 轨道顺序） */
@@ -41,76 +41,9 @@ export interface RemuxProbe {
   videoCodec: string;
   /** 所有音轨及其是否可在本机播放 */
   audioTracks: { track: MkvTrack; playable: boolean }[];
-}
-
-/** 已下载字节数（诊断用） */
-export const netStats = { bytes: 0, requests: 0, lastStatus: 0 };
-
-/**
- * 读取文件的 [start, end) 字节。按流读取，读够就停：
- * - 服务器忽略 Range、返回整个文件时不会把几十 GB 全下下来
- * - 15 秒没有收到任何数据就中止，避免无限等待
- */
-async function fetchRange(url: string, start: number, end: number, signal?: AbortSignal): Promise<{ data: Uint8Array; total?: number }> {
-  const ctrl = new AbortController();
-  const onAbort = () => ctrl.abort();
-  signal?.addEventListener('abort', onAbort);
-  let stalled = false;
-  let timer = 0;
-  const arm = () => {
-    clearTimeout(timer);
-    timer = window.setTimeout(() => {
-      stalled = true;
-      ctrl.abort();
-    }, 15000);
-  };
-  arm();
-  try {
-    netStats.requests++;
-    const res = await fetch(url, { headers: { Range: `bytes=${start}-${end - 1}` }, signal: ctrl.signal });
-    netStats.lastStatus = res.status;
-    if (!res.ok) throw new RemuxError('HTTP', `HTTP ${res.status}`);
-    let total: number | undefined;
-    const cr = res.headers.get('Content-Range');
-    if (cr) {
-      const m = /\/(\d+)/.exec(cr);
-      if (m) total = Number(m[1]);
-    }
-    const full = res.status === 200;
-    if (full && start > 0) {
-      ctrl.abort();
-      throw new RemuxError('NoRange', '服务器不支持按范围读取文件');
-    }
-    const want = end - start;
-    const out = new Uint8Array(want);
-    let got = 0;
-    if (res.body && 'getReader' in res.body) {
-      const reader = res.body.getReader();
-      while (got < want) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        arm();
-        const n = Math.min(value.length, want - got);
-        out.set(n === value.length ? value : value.subarray(0, n), got);
-        got += n;
-        netStats.bytes += n;
-      }
-      if (got >= want) reader.cancel().catch(() => undefined);
-    } else {
-      const buf = new Uint8Array(await res.arrayBuffer());
-      got = Math.min(want, buf.length);
-      out.set(buf.subarray(0, got));
-      netStats.bytes += got;
-    }
-    if (full && !total) total = undefined;
-    return { data: got === want ? out : out.subarray(0, got), total };
-  } catch (e) {
-    if (stalled) throw new RemuxError('NetworkStalled', '读取文件超时');
-    throw e;
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
-  }
+  source: ByteSource;
+  /** 读取方式说明（诊断用） */
+  sourceNote: string;
 }
 
 function audioCodecString(t: MkvTrack): string | null {
@@ -148,24 +81,23 @@ export function mseSummary(videoCodec?: string): string {
 }
 
 /** 读取 MKV 头部并检查本机能否播放其中的视频轨 */
-export async function probeMkv(url: string, audioOrder?: number, signal?: AbortSignal): Promise<RemuxProbe & { size?: number }> {
+export async function probeMkv(urls: string[], audioOrder?: number): Promise<RemuxProbe & { size?: number }> {
   const MS = getMediaSourceClass();
   if (!MS) throw new RemuxError('NoMSE');
   let want = 512 * 1024;
-  let head: Uint8Array = new Uint8Array(0);
-  let size: number | undefined;
+  let opened: Awaited<ReturnType<typeof openSource>>;
+  try {
+    opened = await openSource(urls, want);
+  } catch (e) {
+    const err = e as Error;
+    throw new RemuxError('Fetch', err.message.startsWith('读取') ? err.message : `读取文件失败（${err.name}: ${err.message}）`);
+  }
+  const source = opened.source;
+  let head = opened.head;
+  const size = opened.total;
   let info: MkvInfo | null = null;
-  for (let attempt = 0; attempt < 5 && !info; attempt++) {
-    let r: { data: Uint8Array; total?: number };
-    try {
-      r = await fetchRange(url, 0, want, signal);
-    } catch (e) {
-      const err = e as Error;
-      // Safari 的跨域/网络错误只有 “Load failed” 这类笼统信息，加上上下文
-      throw new RemuxError('Fetch', `读取文件失败（${err.name}: ${err.message}）`);
-    }
-    head = r.data;
-    size = r.total ?? size;
+  for (let attempt = 0; attempt < 6 && !info; attempt++) {
+    if (attempt > 0) head = await source.read(0, want);
     let p: ReturnType<typeof parseHeader>;
     try {
       p = parseHeader(head, 0);
@@ -190,7 +122,7 @@ export async function probeMkv(url: string, audioOrder?: number, signal?: AbortS
   const audioTracks = info.tracks.filter((t) => t.type === 'audio').map((track) => ({ track, playable: audioPlayable(track) }));
   let audio = audioTracks.find((a) => a.track.order === audioOrder)?.track;
   if (audioOrder === undefined || !audio) audio = audioTracks[0]?.track;
-  return { info, video, audio, videoCodec: mp4v.codec, audioTracks, size };
+  return { info, video, audio, videoCodec: mp4v.codec, audioTracks, size, source, sourceNote: `${source.mode}${opened.note ? ' · ' + opened.note : ''}` };
 }
 
 // ---------------- 帧 → MP4 样本 ----------------
@@ -398,6 +330,9 @@ export class MkvRemuxer {
   private destroyed = false;
   private eos = false;
   private info!: MkvInfo;
+  private src!: ByteSource;
+  /** MediaSource 的挂载方式（诊断用） */
+  attachMode = '';
   private probe!: RemuxProbe & { size?: number };
   private listeners: [string, EventListener][] = [];
   /** 当前播放的音轨（可能与请求的不同：请求的音轨本机不支持时自动换） */
@@ -417,6 +352,7 @@ export class MkvRemuxer {
   async open(probe: RemuxProbe & { size?: number }, startTime: number): Promise<void> {
     this.probe = probe;
     this.info = probe.info;
+    this.src = probe.source;
     this.size = this.opts.size || probe.size || 0;
     if (!this.size) throw new RemuxError('NoSize');
     const bitrate = this.opts.bitrate || (this.info.duration > 0 ? (this.size * 8) / this.info.duration : 0);
@@ -430,23 +366,10 @@ export class MkvRemuxer {
     }
     this.audioTrack = audio;
 
-    const MS = getMediaSourceClass()!;
-    const ms = new MS();
-    this.ms = ms;
-    const v = this.video;
-    if ('ManagedMediaSource' in window && MS === (window as unknown as { ManagedMediaSource: MSClass }).ManagedMediaSource) {
-      v.disableRemotePlayback = true;
-    }
     this.stage = 'sourceopen';
-    this.objectUrl = URL.createObjectURL(ms);
-    await new Promise<void>((resolve, reject) => {
-      const t = setTimeout(() => reject(new RemuxError('SourceOpenTimeout')), 10000);
-      ms.addEventListener('sourceopen', () => {
-        clearTimeout(t);
-        resolve();
-      }, { once: true });
-      v.src = this.objectUrl;
-    });
+    const v = this.video;
+    const ms = await this.attachMediaSource();
+    this.ms = ms;
     if (this.destroyed) return;
     if (this.info.duration > 0) ms.duration = this.info.duration;
 
@@ -463,14 +386,14 @@ export class MkvRemuxer {
 
     // 读取 Cues（用于跳转）
     this.stage = 'cues';
-    if (this.info.cuesPosition && this.info.cuesPosition < this.size) {
+    if (this.src.seekable && this.info.cuesPosition && this.info.cuesPosition < this.size) {
       try {
-        const head = await fetchRange(this.opts.url, this.info.cuesPosition, Math.min(this.size, this.info.cuesPosition + 16), undefined);
+        const head = await this.src.read(this.info.cuesPosition, Math.min(this.size, this.info.cuesPosition + 16));
         // 先读元素头拿到大小，再读整个 Cues
-        const h = readElementHeader(head.data, 0);
+        const h = readElementHeader(head, 0);
         if (h && h.size > 0 && h.size < 64 * 1024 * 1024) {
-          const all = await fetchRange(this.opts.url, this.info.cuesPosition, Math.min(this.size, this.info.cuesPosition + h.headerSize + h.size));
-          this.cues = parseCues(all.data, this.info, probe.video.number);
+          const all = await this.src.read(this.info.cuesPosition, Math.min(this.size, this.info.cuesPosition + h.headerSize + h.size));
+          this.cues = parseCues(all, this.info, probe.video.number);
         }
       } catch (e) {
         this.opts.log?.('cues failed', e);
@@ -495,6 +418,77 @@ export class MkvRemuxer {
       if (v.readyState >= 1) set();
       else v.addEventListener('loadedmetadata', set, { once: true });
     }
+  }
+
+  /**
+   * 把 MediaSource 挂到 <video>。不同 Safari 版本 / 打开方式（例如 file:// 页面的 blob:null 地址）
+   * 只接受其中一部分方式，所以依次尝试：srcObject、对象 URL；ManagedMediaSource、MediaSource。
+   */
+  private async attachMediaSource(): Promise<MediaSource> {
+    const w = window as unknown as { ManagedMediaSource?: MSClass; MediaSource?: MSClass };
+    const v = this.video as HTMLVideoElement & { srcObject: unknown };
+    const kinds: [string, MSClass][] = [];
+    if (w.ManagedMediaSource) kinds.push(['MMS', w.ManagedMediaSource]);
+    if (w.MediaSource) kinds.push(['MSE', w.MediaSource]);
+    const errors: string[] = [];
+    for (const [name, Cls] of kinds) {
+      for (const how of ['srcObject', 'url'] as const) {
+        if (this.destroyed) throw new RemuxError('Destroyed');
+        const ms = new Cls();
+        let url = '';
+        try {
+          v.disableRemotePlayback = name === 'MMS';
+          await new Promise<void>((resolve, reject) => {
+            const cleanup = () => {
+              clearTimeout(timer);
+              ms.removeEventListener('sourceopen', onOpen);
+              v.removeEventListener('error', onError);
+            };
+            const onOpen = () => {
+              cleanup();
+              resolve();
+            };
+            const onError = () => {
+              cleanup();
+              reject(new Error(`MediaError ${v.error?.code ?? '?'}`));
+            };
+            const timer = window.setTimeout(() => {
+              cleanup();
+              reject(new Error('timeout'));
+            }, 8000);
+            ms.addEventListener('sourceopen', onOpen);
+            v.addEventListener('error', onError);
+            try {
+              if (how === 'srcObject') {
+                v.removeAttribute('src');
+                v.srcObject = ms;
+              } else {
+                v.srcObject = null;
+                url = URL.createObjectURL(ms);
+                v.src = url;
+              }
+            } catch (e) {
+              cleanup();
+              reject(e);
+            }
+          });
+          this.objectUrl = url;
+          this.attachMode = `${name}+${how}`;
+          return ms;
+        } catch (e) {
+          errors.push(`${name}+${how}: ${(e as Error).message}`);
+          if (url) URL.revokeObjectURL(url);
+          try {
+            v.srcObject = null;
+          } catch {
+            /* ignore */
+          }
+          v.removeAttribute('src');
+          v.load();
+        }
+      }
+    }
+    throw new RemuxError('Attach', `无法挂载 MediaSource（${errors.join('; ')}）`);
   }
 
   /** Safari 遇到缓冲区开头的小空隙会一直等待；这里像 hls.js 一样跳过去 */
@@ -533,6 +527,8 @@ export class MkvRemuxer {
     const v = this.video;
     return [
       this.stage,
+      this.attachMode,
+      this.probe?.sourceNote,
       `已下载 ${(netStats.bytes / 1048576).toFixed(1)}MB/${netStats.requests}次 HTTP${netStats.lastStatus}`,
       `视频 ${this.vpack?.track.codec || ''} [${r(this.vq?.sb)}] 队列${this.vq?.pending ?? 0}`,
       `音频 ${this.apack?.track?.codec || this.audioTrack?.codecId || '无'} [${r(this.aq?.sb)}] 队列${this.aq?.pending ?? 0}`,
@@ -631,7 +627,7 @@ export class MkvRemuxer {
         this.abort = new AbortController();
         let data: Uint8Array;
         try {
-          data = (await fetchRange(this.opts.url, this.filePos, end, this.abort.signal)).data;
+          data = await this.src.read(this.filePos, end, this.src.seekable ? this.abort.signal : undefined);
         } catch (e) {
           if (gen !== this.gen || this.destroyed) return;
           throw e;
@@ -723,6 +719,12 @@ export class MkvRemuxer {
       /* ignore */
     }
     if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
+    try {
+      (this.video as HTMLVideoElement & { srcObject: unknown }).srcObject = null;
+    } catch {
+      /* ignore */
+    }
+    this.src?.close();
     this.ms = null;
   }
 }

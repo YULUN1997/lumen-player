@@ -1,0 +1,256 @@
+// 读取远程文件的字节：优先按 Range 分段读取；服务器不支持 Range 时退化为从头顺序读取。
+
+export class SourceError extends Error {
+  constructor(public code: string, message?: string) {
+    super(message || code);
+  }
+}
+
+/** 已下载字节数（诊断用） */
+export const netStats = { bytes: 0, requests: 0, lastStatus: 0 };
+
+const STALL_MS = 15000;
+
+function stallGuard(ctrl: AbortController) {
+  let timer = 0;
+  const state = { stalled: false };
+  const arm = () => {
+    clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      state.stalled = true;
+      ctrl.abort();
+    }, STALL_MS);
+  };
+  const stop = () => clearTimeout(timer);
+  return { arm, stop, state };
+}
+
+/**
+ * 读取 [start, end)：按流读取，读够就停；15 秒没有数据就中止。
+ * 返回 status，调用方据此判断服务器是否支持 Range（206）。
+ */
+export async function fetchRange(url: string, start: number, end: number, signal?: AbortSignal): Promise<{ data: Uint8Array; status: number; total?: number }> {
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  signal?.addEventListener('abort', onAbort);
+  const g = stallGuard(ctrl);
+  g.arm();
+  try {
+    netStats.requests++;
+    const res = await fetch(url, { headers: { Range: `bytes=${start}-${end - 1}` }, signal: ctrl.signal });
+    netStats.lastStatus = res.status;
+    if (!res.ok) throw new SourceError('HTTP', `HTTP ${res.status}`);
+    let total: number | undefined;
+    const cr = res.headers.get('Content-Range');
+    const m = cr && /\/(\d+)/.exec(cr);
+    if (m) total = Number(m[1]);
+    if (res.status === 200 && start > 0) {
+      ctrl.abort();
+      throw new SourceError('NoRange', '服务器不支持按范围读取文件');
+    }
+    const want = end - start;
+    const out = new Uint8Array(want);
+    let got = 0;
+    if (res.body && 'getReader' in res.body) {
+      const reader = res.body.getReader();
+      while (got < want) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        g.arm();
+        const n = Math.min(value.length, want - got);
+        out.set(n === value.length ? value : value.subarray(0, n), got);
+        got += n;
+        netStats.bytes += n;
+      }
+      if (got >= want) reader.cancel().catch(() => undefined);
+    } else {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      got = Math.min(want, buf.length);
+      out.set(buf.subarray(0, got));
+      netStats.bytes += got;
+    }
+    return { data: got === want ? out : out.subarray(0, got), status: res.status, total };
+  } catch (e) {
+    if (g.state.stalled) throw new SourceError('NetworkStalled', '读取文件超时');
+    throw e;
+  } finally {
+    g.stop();
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+export interface ByteSource {
+  readonly mode: 'range' | 'linear';
+  readonly url: string;
+  /** 能否高效地随机读取（决定是否读取 Cues、跳转是否快速） */
+  readonly seekable: boolean;
+  read(start: number, end: number, signal?: AbortSignal): Promise<Uint8Array>;
+  close(): void;
+}
+
+class RangeSource implements ByteSource {
+  readonly mode = 'range' as const;
+  readonly seekable = true;
+  constructor(readonly url: string) {}
+  async read(start: number, end: number, signal?: AbortSignal) {
+    return (await fetchRange(this.url, start, end, signal)).data;
+  }
+  close() {}
+}
+
+const HEAD_MAX = 16 * 1024 * 1024;
+
+/**
+ * 服务器忽略 Range 时：只用一个连接从头顺序读取。
+ * 文件开头的 16 MB 会缓存（文件头解析会回头读）；往回跳或跳到很远的位置需要从头重新读，比较慢。
+ */
+class LinearSource implements ByteSource {
+  readonly mode = 'linear' as const;
+  readonly seekable = false;
+  private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  private ctrl: AbortController | null = null;
+  private offset = 0; // 下一个要交付的字节位置
+  private left: Uint8Array = new Uint8Array(0); // 已经从网络读到、尚未交付的数据（位于 offset）
+  private head = new Uint8Array(0);
+  private busy: Promise<unknown> = Promise.resolve();
+  constructor(readonly url: string) {}
+
+  read(start: number, end: number): Promise<Uint8Array> {
+    // 串行执行，避免并发读同一个流
+    const p = this.busy.then(() => this.doRead(start, end));
+    this.busy = p.catch(() => undefined);
+    return p;
+  }
+
+  private async restart() {
+    this.close();
+    this.ctrl = new AbortController();
+    netStats.requests++;
+    const g = stallGuard(this.ctrl);
+    g.arm();
+    try {
+      const res = await fetch(this.url, { signal: this.ctrl.signal });
+      netStats.lastStatus = res.status;
+      if (!res.ok || !res.body) throw new SourceError('HTTP', `HTTP ${res.status}`);
+      this.reader = res.body.getReader();
+    } catch (e) {
+      if (g.state.stalled) throw new SourceError('NetworkStalled', '读取文件超时');
+      throw e;
+    } finally {
+      g.stop();
+    }
+    this.offset = 0;
+    this.left = new Uint8Array(0);
+  }
+
+  /** 从网络取下一块（位于 offset） */
+  private async pull(): Promise<Uint8Array | null> {
+    if (this.left.length) {
+      const c = this.left;
+      this.left = new Uint8Array(0);
+      return c;
+    }
+    if (!this.reader) await this.restart();
+    const ctrl = this.ctrl!;
+    const g = stallGuard(ctrl);
+    g.arm();
+    try {
+      const { done, value } = await this.reader!.read();
+      if (done || !value) return null;
+      netStats.bytes += value.length;
+      if (this.offset < HEAD_MAX && this.offset === this.head.length) {
+        const n = Math.min(value.length, HEAD_MAX - this.offset);
+        const h = new Uint8Array(this.head.length + n);
+        h.set(this.head);
+        h.set(value.subarray(0, n), this.head.length);
+        this.head = h;
+      }
+      return value;
+    } catch (e) {
+      if (g.state.stalled) throw new SourceError('NetworkStalled', '读取文件超时');
+      throw e;
+    } finally {
+      g.stop();
+    }
+  }
+
+  private async doRead(start: number, end: number): Promise<Uint8Array> {
+    if (end <= this.head.length) return this.head.slice(start, end);
+    const out = new Uint8Array(end - start);
+    let got = 0;
+    let pos = start;
+    // 开头部分在缓存里，且缓存和流是连续的
+    if (pos < this.offset) {
+      if (this.offset <= this.head.length && pos < this.head.length) {
+        const part = this.head.subarray(pos, this.offset);
+        out.set(part);
+        got = part.length;
+        pos = this.offset;
+      } else {
+        await this.restart();
+      }
+    }
+    while (got < out.length) {
+      const c = await this.pull();
+      if (!c) break;
+      const cStart = this.offset;
+      this.offset += c.length;
+      if (this.offset <= pos) continue; // 跳过目标之前的数据
+      const from = Math.max(0, pos - cStart);
+      const n = Math.min(c.length - from, out.length - got);
+      out.set(c.subarray(from, from + n), got);
+      got += n;
+      pos += n;
+      const used = from + n;
+      if (used < c.length) {
+        // 多读的部分留到下次
+        this.left = c.subarray(used);
+        this.offset -= c.length - used;
+      }
+    }
+    return got === out.length ? out : out.subarray(0, got);
+  }
+
+  close() {
+    this.reader?.cancel().catch(() => undefined);
+    this.ctrl?.abort();
+    this.reader = null;
+    this.ctrl = null;
+  }
+}
+
+/**
+ * 依次尝试各个地址，找到支持 Range 的就用它；都不支持时从头顺序读取。
+ * 同时返回文件开头的数据，避免重复下载。
+ */
+export async function openSource(urls: string[], headBytes: number): Promise<{ source: ByteSource; head: Uint8Array; total?: number; note: string }> {
+  const notes: string[] = [];
+  let lastErr: unknown;
+  for (const url of urls) {
+    try {
+      const r = await fetchRange(url, 0, headBytes);
+      if (r.status === 206) return { source: new RangeSource(url), head: r.data, total: r.total, note: notes.join('; ') };
+      notes.push(`${shortName(url)}: HTTP ${r.status}（不支持 Range）`);
+    } catch (e) {
+      lastErr = e;
+      notes.push(`${shortName(url)}: ${(e as Error).name}: ${(e as Error).message}`);
+    }
+  }
+  if (notes.length && notes.every((n) => !/不支持 Range/.test(n))) {
+    throw new SourceError('Fetch', `读取文件失败（${notes.join('; ')}）`);
+  }
+  void lastErr;
+  const url = urls.find((_u, i) => /不支持 Range/.test(notes[i] || '')) || urls[0];
+  const source = new LinearSource(url);
+  const head = await source.read(0, headBytes);
+  return { source, head, note: notes.join('; ') + '；改为顺序读取' };
+}
+
+function shortName(url: string) {
+  try {
+    const p = new URL(url).pathname;
+    return p.split('/').slice(-2).join('/');
+  } catch {
+    return url.slice(0, 40);
+  }
+}

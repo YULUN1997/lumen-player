@@ -399,7 +399,7 @@ function Player({ itemId }: { itemId: string }) {
     };
     const onDur = () => setVideoDuration(v.duration);
     const onError = () => {
-      if (!planRef.current || !v.error) return;
+      if (!planRef.current || !v.error || attachRef.current?.attaching) return;
       handleFatal(`MediaError ${v.error.code}`);
     };
     const onVolume = () => {
