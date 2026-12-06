@@ -88,3 +88,10 @@ ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1280x720:rate=3
 # PGS 图形字幕
 node tools/gen-sup.mjs "$OUT/mkv/pgs.sup" 60 1280 720
 ffmpeg -hide_banner -loglevel error -y -i "$OUT/mkv/h264_ac3.mkv" -i "$OUT/mkv/pgs.sup" -map 0 -map 1 -c copy "$OUT/mkv/h264_ac3_pgs.mkv"
+
+# DTS / TrueHD 音轨（浏览器内转码测试）：5.1，每个声道频率不同；第二条音轨是 AC3 立体声
+AE="aevalsrc=0.3*sin(2*PI*300*t)|0.3*sin(2*PI*400*t)|0.3*sin(2*PI*500*t)|0.3*sin(2*PI*60*t)|0.3*sin(2*PI*700*t)|0.3*sin(2*PI*800*t):s=48000:c=5.1"
+ffmpeg -hide_banner -loglevel error -y -i "$OUT/mkv/h264_ac3.mkv" -f lavfi -i "$AE" -t 60 -map 0:v -map 1:a -map 0:a:1 -c:v copy \
+  -c:a:0 dca -strict -2 -b:a:0 1509k -c:a:1 ac3 -metadata:s:a:0 title="DTS 5.1" "$OUT/mkv/h264_dts.mkv"
+ffmpeg -hide_banner -loglevel error -y -i "$OUT/mkv/h264_ac3.mkv" -f lavfi -i "$AE" -t 60 -map 0:v -map 1:a -c:v copy \
+  -c:a:0 truehd -strict -2 -metadata:s:a:0 title="TrueHD 5.1" "$OUT/mkv/h264_truehd.mkv"

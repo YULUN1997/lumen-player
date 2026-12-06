@@ -54,6 +54,18 @@ const items = {
     ImageTags: { Primary: 'p2' }, BackdropImageTags: ['b2'], container: 'mkv', file: 'mkv/h264_ac3_pgs.mkv',
     streams: [vid('h264'), aud(1, 'ac3', 'eng', 6, true), aud(2, 'aac', 'chi', 2), sub(3, 'pgssub', 'chi', '中文 PGS')],
   },
+  m6: {
+    Id: 'm6', Name: '原始 MKV：H.264 + DTS', Type: 'Movie', MediaType: 'Video', ParentId: 'v-movies', ProductionYear: 2021, RunTimeTicks: 60 * TICKS,
+    Genres: ['测试'], Overview: '真实的 MKV 文件（DTS 5.1 + AC3），用于测试浏览器内 DTS 转码。', DateCreated: '2026-12-03T00:00:00Z',
+    ImageTags: { Primary: 'p3' }, BackdropImageTags: ['b3'], container: 'mkv', file: 'mkv/h264_dts.mkv',
+    streams: [vid('h264'), aud(1, 'dts', 'eng', 6, true), aud(2, 'ac3', 'chi', 6)],
+  },
+  m7: {
+    Id: 'm7', Name: '原始 MKV：H.264 + TrueHD', Type: 'Movie', MediaType: 'Video', ParentId: 'v-movies', ProductionYear: 2021, RunTimeTicks: 60 * TICKS,
+    Genres: ['测试'], Overview: '真实的 MKV 文件（TrueHD 5.1），用于测试浏览器内 TrueHD 转码。', DateCreated: '2026-12-02T00:00:00Z',
+    ImageTags: { Primary: 'p1' }, BackdropImageTags: ['b1'], container: 'mkv', file: 'mkv/h264_truehd.mkv',
+    streams: [vid('h264'), aud(1, 'truehd', 'eng', 6, true)],
+  },
   s1: {
     Id: 's1', Name: '演示剧集', Type: 'Series', IsFolder: true, ParentId: 'v-tv', ProductionYear: 2024, Status: 'Continuing', CommunityRating: 8.8,
     Genres: ['剧情', '悬疑'], Overview: '一部三集的测试剧集，用于测试下一集、跳过片头等功能。', DateCreated: '2026-12-01T00:00:00Z',

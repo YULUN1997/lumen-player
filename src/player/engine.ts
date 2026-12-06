@@ -134,6 +134,8 @@ export interface RemuxAudioResult {
   playingCodec?: string;
   /** 请求的音轨本机不支持时，它的编码 */
   skippedCodec?: string;
+  /** 转码器启动失败的原因 */
+  transcodeError?: string;
 }
 
 export class StreamAttachment {
@@ -219,6 +221,7 @@ export class StreamAttachment {
         playing: r.audioTrack?.order,
         playingCodec: codecName(r.audioTrack?.codecId),
         skippedCodec: r.audioSkipped ? codecName(r.audioSkipped.codecId) : undefined,
+        transcodeError: r.transcodeError || undefined,
       };
       return;
     }

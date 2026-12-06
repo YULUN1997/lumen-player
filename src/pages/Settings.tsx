@@ -127,6 +127,9 @@ export default function SettingsPage() {
           <span className="grow">Lumen</span>
           <span className="muted">v{APP_VERSION}</span>
         </div>
+        <div className="setting-row">
+          <span className="grow muted small">{t('ffmpegNotice')}</span>
+        </div>
       </Group>
 
       <Sheet open={sheet === 'bitrate'} title={t('maxQuality')} onClose={() => setSheet(null)}>

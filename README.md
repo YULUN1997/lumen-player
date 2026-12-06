@@ -14,6 +14,7 @@
 
 **播放**
 - **MKV 本地转封装（不需要服务器转码）**：在浏览器里把 MKV 换成 MP4 外壳，再交给系统解码器播放，音视频数据原样保留。服务器只按字节范围发送原始文件，不占 CPU，也不需要 Emby 的转码功能。支持 HEVC / 杜比视界（Profile 5、8）/ H.264，EAC3（含 Atmos）/ AC3 / AAC，可以自由切换音轨、任意跳转。设置里的“本地转封装 MKV”可以关闭
+- **DTS / DTS-HD MA / TrueHD（含 Atmos）音轨在浏览器里实时转码**：解码后重新编码为 AAC 5.1（448 kbps），在后台线程（Web Worker）中运行，不占用页面主线程；服务器仍然只发送原始文件。DTS-HD MA 解码其 5.1 核心，7.1 折叠为 5.1
 - 如果所选音轨在本设备无法解码，会自动换成能播放的音轨并提示
 - **MKV 服务器转封装**：根据设备真实解码能力生成 DeviceProfile。Emby 会尽量只换封装（MKV→HLS，视频原样复制、画质无损）；DTS / TrueHD 这类浏览器不支持的音轨只转码音频
 - Safari / iOS 用原生 HLS，可硬解 HEVC，支持 AC3/EAC3（杜比）直通；其他浏览器按需加载 hls.js
@@ -113,12 +114,12 @@ window.LUMEN_CONFIG = {
 | HEVC | ✅ | ✅ | ✅ | ✅（需要硬件支持） |
 | 杜比视界 | ✅ | ✅ | ✅ | Profile 8 按 HDR10 播放；Profile 5 不支持 |
 | AC3 / EAC3（杜比） | ✅ | ✅ | ✅ | ❌ 浏览器不能解码，需要服务器转码或换音轨 |
-| DTS / TrueHD | 需服务器转码音频 | 需服务器转码音频 | 需服务器转码音频 | 需服务器转码音频 |
+| DTS / TrueHD | ✅ 浏览器内转码为 AAC 5.1 | ✅ 同左 | ✅ 同左 | ✅ 同左 |
 | ASS 特效字幕 | ✅（原生全屏时降级为纯文本） | ✅ | ✅ | ✅ |
 | 全屏 | 系统播放器全屏 | 页面全屏 | 页面全屏 | 页面全屏 |
 
 - iPhone 不支持网页元素全屏。点全屏会进入系统播放器，这时字幕用系统样式显示纯文本。在“添加到主屏幕”的独立模式下横屏播放，本身就接近全屏，ASS 特效完整显示。
-- **服务器不能转码时**：MKV 用本地转封装播放。Mac 上请用 Safari（能解码杜比音轨）；Chrome 无法解码 AC3/EAC3，只能换成 AAC 等音轨。DTS / TrueHD 音轨所有浏览器都不能解码，需要换音轨
+- **服务器不能转码时**：MKV 用本地转封装播放。Mac 上请用 Safari（能解码杜比音轨）；Chrome 无法解码 AC3/EAC3，只能换成 AAC 等音轨。DTS / TrueHD 音轨由播放器自带的解码器转码为 AAC 播放（会占用一些 CPU，iPhone 上较明显）
 - 本地转封装要求 Emby 允许直接下载原始文件（`/Videos/{id}/stream.mkv?Static=true`，默认允许）
 - 视频编码（HEVC/H.264）能否直通由浏览器决定；不能直通时由 Emby 转码，会占用服务器 CPU/GPU（Emby 的硬件转码需要 Premiere）。
 
@@ -129,6 +130,8 @@ src/
   api/          Emby API 客户端与类型
   player/       播放器：DeviceProfile、串流引擎、字幕、BIF、控件
   player/mkv/   MKV 解析（EBML）、fMP4 封装、MSE 本地转封装
+  player/audio/ DTS / TrueHD → AAC 转码（WebAssembly + Web Worker）
+wasm/           转码器的 C 源码和编译脚本（FFmpeg 子集）
   pages/        登录、首页、媒体库、详情、搜索、收藏、设置
   components/   卡片、布局、弹出面板、图标
   lib/          存储、国际化、平台检测、格式化
@@ -136,3 +139,19 @@ public/         PWA 清单、Service Worker、图标、config.js
 deploy/         nginx 配置模板
 mock/           模拟 Emby 服务器（仅开发测试）
 ```
+
+## 音频转码器（WebAssembly）
+
+`src/player/audio/audiotc.wasm` 由 `wasm/audiotc.c` 和 FFmpeg n7.1 的一个子集（dca / truehd / mlp 解码器、aac 编码器）编译而成，已经随源码提供，平时不需要重新编译。重新编译：
+
+```bash
+git clone --depth 1 -b n7.1 https://git.ffmpeg.org/ffmpeg.git ~/build/ffmpeg
+FFMPEG_DIR=~/build/ffmpeg ./wasm/configure-ffmpeg.sh
+make -C ~/build/ffmpeg -j8 libavcodec/libavcodec.a libavutil/libavutil.a
+FFMPEG_DIR=~/build/ffmpeg ./wasm/build.sh
+```
+
+需要 clang 18、lld、wasi-libc 和 wasm32 的 compiler-rt（Debian/Ubuntu：`clang lld wasi-libc libclang-rt-18-dev-wasm32`）。
+
+**许可**：转码器包含 FFmpeg 代码，FFmpeg 以 LGPL 2.1 或更高版本授权（本构建未启用任何 GPL 组件）。FFmpeg 源码见 https://ffmpeg.org ，编译配置见 `wasm/configure-ffmpeg.sh`，可以按上面的步骤用修改过的 FFmpeg 重新编译并替换 `audiotc.wasm`。
+

@@ -4,6 +4,10 @@
 import { ClusterReader, parseCues, parseHeader, readElementHeader, type CuePoint, type MkvFrame, type MkvInfo, type MkvTrack } from './matroska';
 import { netStats, openSource, type ByteSource, type ByteStream } from './source';
 import { UnsupportedCodecError, initSegment, makeTrack, mediaSegment, type Mp4Sample, type Mp4Track } from './mp4';
+import type { AudioSink } from '../audio/tcpacker';
+import { transcodeKind } from '../audio/kinds';
+import { transcoderAvailable } from '../audio/kinds';
+import type { WorkerTranscodeSink } from '../audio/sink';
 
 type MSClass = typeof MediaSource;
 export function getMediaSourceClass(): MSClass | null {
@@ -64,6 +68,8 @@ export interface RemuxProbe {
 
 function audioCodecString(t: MkvTrack): string | null {
   const c = t.codecId;
+  // DTS / TrueHD：在浏览器里转码为 AAC
+  if (transcodeKind(c) >= 0) return transcoderAvailable() ? 'mp4a.40.2' : null;
   if (c === 'A_EAC3') return 'ec-3';
   if (c === 'A_AC3') return 'ac-3';
   if (c === 'A_AAC' || c.startsWith('A_AAC/')) {
@@ -211,7 +217,7 @@ export class VideoPacker {
 }
 
 /** 音频：每批帧打成一个片段 */
-export class AudioPacker {
+export class AudioPacker implements AudioSink {
   private pending: MkvFrame[] = [];
   private seq = 1;
   private nextTs = -1;
@@ -331,7 +337,7 @@ export class MkvRemuxer {
   private vq: SbQueue | null = null;
   private aq: SbQueue | null = null;
   private vpack: VideoPacker | null = null;
-  private apack: AudioPacker | null = null;
+  private apack: AudioSink | null = null;
   private reader: ClusterReader | null = null;
   private cues: CuePoint[] = [];
   private filePos = 0;
@@ -359,6 +365,8 @@ export class MkvRemuxer {
   /** 当前播放的音轨（可能与请求的不同：请求的音轨本机不支持时自动换） */
   audioTrack?: MkvTrack;
   audioSkipped?: MkvTrack;
+  /** 转码器启动失败的原因 */
+  transcodeError = '';
   /** 当前阶段（诊断用） */
   stage = 'init';
   lastError = '';
@@ -385,6 +393,33 @@ export class MkvRemuxer {
       this.audioSkipped = audio;
       audio = probe.audioTracks.find((a) => a.playable)?.track;
     }
+    // DTS / TrueHD：先准备好转码器（下载编译 WebAssembly、启动 Worker）；失败时换一条能直接播放的音轨
+    let tcSink: WorkerTranscodeSink | null = null;
+    if (audio && transcodeKind(audio.codecId) >= 0) {
+      this.stage = 'audio-decoder';
+      try {
+        const { WorkerTranscodeSink } = await import('../audio/sink');
+        tcSink = await WorkerTranscodeSink.create(
+          audio,
+          2,
+          (o) => {
+            if (o.init) this.aq?.append(o.init, true);
+            if (o.seg) this.aq?.append(o.seg);
+            void this.pump();
+          },
+          (msg) => this.fail(new RemuxError('AudioTranscode', `音频转码失败：${msg}`)),
+        );
+      } catch (e) {
+        this.opts.log?.('audio transcoder failed', e);
+        this.transcodeError = (e as Error)?.message || String(e);
+        this.audioSkipped = audio;
+        audio = probe.audioTracks.find((a) => a.playable && transcodeKind(a.track.codecId) < 0)?.track;
+      }
+      if (this.destroyed) {
+        tcSink?.close();
+        return;
+      }
+    }
     this.audioTrack = audio;
 
     this.stage = 'sourceopen';
@@ -402,7 +437,7 @@ export class MkvRemuxer {
     if (audio) {
       const codec = audioCodecString(audio)!;
       this.aq = new SbQueue(ms.addSourceBuffer(`audio/mp4; codecs="${codec}"`), onErr, () => this.makeRoom());
-      this.apack = new AudioPacker(audio, 2);
+      this.apack = tcSink || new AudioPacker(audio, 2);
     }
 
     // 读取 Cues（用于跳转）
@@ -565,7 +600,7 @@ export class MkvRemuxer {
       this.probe?.sourceNote,
       `已下载 ${(netStats.bytes / 1048576).toFixed(1)}MB/${netStats.requests}次 HTTP${netStats.lastStatus}`,
       `视频 ${this.vpack?.track.codec || ''} [${r(this.vq?.sb)}] 队列${this.vq?.pending ?? 0}`,
-      `音频 ${this.apack?.track?.codec || this.audioTrack?.codecId || '无'} [${r(this.aq?.sb)}] 队列${this.aq?.pending ?? 0}`,
+      `音频 ${this.apack?.track?.codec || this.audioTrack?.codecId || '无'}${this.apack?.transcoded ? `(转码 ${(this.apack as WorkerTranscodeSink).where} 待处理${this.apack.backlog})` : ''} [${r(this.aq?.sb)}] 队列${this.aq?.pending ?? 0}`,
       `t=${v.currentTime.toFixed(1)} rs=${v.readyState} ns=${v.networkState} ms=${this.ms?.readyState || '-'}`,
       this.lastError && `错误 ${this.lastError}`,
     ]
@@ -674,6 +709,8 @@ export class MkvRemuxer {
           return;
         }
         if (ahead > this.ahead || (this.vq && this.vq.pending > 6)) break;
+        // 音频转码跟不上时先等一等，避免视频越读越多
+        if ((this.apack?.backlog || 0) > 600) break;
         if (this.filePos >= this.size) {
           await this.finish(gen);
           break;
@@ -808,6 +845,8 @@ export class MkvRemuxer {
       /* ignore */
     }
     this.src?.close();
+    this.apack?.close?.();
+    this.apack = null;
     this.ms = null;
   }
 }

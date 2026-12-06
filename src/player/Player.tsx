@@ -9,6 +9,7 @@ import { t } from '../lib/i18n';
 import { canElementFullscreen, enterFullscreen, exitFullscreen, fullscreenElement, isIOS, isTouch, isWebKit } from '../lib/platform';
 import { trackDesc } from '../pages/Item';
 import { parseBif, releaseBif, type BifIndex } from './bif';
+import { transcoderAvailable } from './audio/kinds';
 import { buildDeviceProfile, detectCapabilities } from './deviceProfile';
 import { analyzeTranscodeUrl, isMatroska, planStream, remuxPlan, StreamAttachment, type StreamPlan } from './engine';
 import { SeekBar } from './SeekBar';
@@ -40,11 +41,16 @@ type VideoEl = HTMLVideoElement & {
   webkitShowPlaybackTargetPicker?: () => void;
 };
 
-/** 浏览器能否解码这条音轨（本地转封装时只支持 AAC / AC3 / EAC3） */
+/** 需要浏览器内转码（DTS / TrueHD → AAC）的音轨 */
+function audioNeedsTranscode(codec: string | undefined): boolean {
+  return /dts|dca|truehd|mlp/.test((codec || '').toLowerCase());
+}
+
+/** 浏览器能否解码这条音轨（本地转封装时：AAC / AC3 / EAC3 直接播放，DTS / TrueHD 在浏览器里转码） */
 function audioDecodable(codec: string | undefined, remux: boolean): boolean {
   const c = (codec || '').toLowerCase();
   const caps = detectCapabilities();
-  if (/dts|truehd|mlp/.test(c)) return false;
+  if (audioNeedsTranscode(c)) return remux && transcoderAvailable();
   if (c === 'eac3') return remux ? caps.eac3Mse : caps.eac3;
   if (c === 'ac3') return remux ? caps.ac3Mse : caps.ac3;
   if (c === 'aac') return true;
@@ -270,8 +276,14 @@ function Player({ itemId }: { itemId: string }) {
             optsRef.current = { ...(optsRef.current as StartOpts), audioIdx: ra.playing };
             setAudioIdx(ra.playing);
           }
-          if (ra.skippedCodec) {
-            const noBrowser = /DTS|TRUEHD|MLP/i.test(ra.skippedCodec);
+          if (ra.skippedCodec && ra.transcodeError) {
+            toast(
+              ra.playing !== undefined
+                ? t('audioTcFailedSwitched', ra.skippedCodec, ra.transcodeError, ra.playingCodec || '')
+                : t('audioTcFailed', ra.skippedCodec, ra.transcodeError),
+            );
+          } else if (ra.skippedCodec) {
+            const noBrowser = /DTS|TRUEHD|MLP/i.test(ra.skippedCodec) && !transcoderAvailable();
             toast(
               ra.playing !== undefined
                 ? t(noBrowser ? 'audioSwitchedNoBrowser' : 'audioSwitched', ra.skippedCodec, ra.playingCodec || '')
@@ -1087,7 +1099,12 @@ function Player({ itemId }: { itemId: string }) {
           options={audioStreams.map((s) => ({
             value: s.Index,
             label: streamLabel(s),
-            desc: [trackDesc(s), audioDecodable(s.Codec, !!plan?.remux) ? '' : t('audioCannotDecode')].filter(Boolean).join(' · '),
+            desc: [
+              trackDesc(s),
+              !audioDecodable(s.Codec, !!plan?.remux) ? t('audioCannotDecode') : plan?.remux && audioNeedsTranscode(s.Codec) ? t('audioTranscoded') : '',
+            ]
+              .filter(Boolean)
+              .join(' · '),
           }))}
           value={audioIdx ?? -1}
           onChange={changeAudio}
