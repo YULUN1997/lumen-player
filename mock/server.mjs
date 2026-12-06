@@ -42,6 +42,18 @@ const items = {
     ImageTags: { Primary: 'p3' }, BackdropImageTags: ['b3'], container: 'mp4', streams: [vid('h264'), aud(1, 'aac', 'eng', 2, true)],
     UserData: { PlaybackPositionTicks: 40 * TICKS, PlayedPercentage: 44, Played: false, IsFavorite: true },
   },
+  m4: {
+    Id: 'm4', Name: '原始 MKV：HEVC 10bit + EAC3', Type: 'Movie', MediaType: 'Video', ParentId: 'v-movies', ProductionYear: 2023, RunTimeTicks: 60 * TICKS,
+    Genres: ['测试'], Overview: '真实的 MKV 文件，用于测试浏览器本地转封装（HEVC Main10 + EAC3 5.1 + AAC）。', DateCreated: '2026-12-05T00:00:00Z',
+    ImageTags: { Primary: 'p1' }, BackdropImageTags: ['b1'], container: 'mkv', file: 'mkv/hevc_eac3.mkv',
+    streams: [vid('hevc', 1280, 720), aud(1, 'eac3', 'eng', 6, true), aud(2, 'aac', 'chi', 2)],
+  },
+  m5: {
+    Id: 'm5', Name: '原始 MKV：H.264 + AC3', Type: 'Movie', MediaType: 'Video', ParentId: 'v-movies', ProductionYear: 2022, RunTimeTicks: 60 * TICKS,
+    Genres: ['测试'], Overview: '真实的 MKV 文件（H.264 B 帧 + AC3 5.1 + AAC）。', DateCreated: '2026-12-04T00:00:00Z',
+    ImageTags: { Primary: 'p2' }, BackdropImageTags: ['b2'], container: 'mkv', file: 'mkv/h264_ac3.mkv',
+    streams: [vid('h264'), aud(1, 'ac3', 'eng', 6, true), aud(2, 'aac', 'chi', 2)],
+  },
   s1: {
     Id: 's1', Name: '演示剧集', Type: 'Series', IsFolder: true, ParentId: 'v-tv', ProductionYear: 2024, Status: 'Continuing', CommunityRating: 8.8,
     Genres: ['剧情', '悬疑'], Overview: '一部三集的测试剧集，用于测试下一集、跳过片头等功能。', DateCreated: '2026-12-01T00:00:00Z',
@@ -68,7 +80,7 @@ const userData = {};
 const ud = (id) => (userData[id] ||= { PlaybackPositionTicks: 0, PlayCount: 0, IsFavorite: false, Played: false, ...(items[id].UserData || {}) });
 
 function dto(it, full = false) {
-  const { streams, container, UserData, ...rest } = it;
+  const { streams, container, UserData, file, ...rest } = it;
   const o = { ...rest, ServerId: 'mock', UserData: ud(it.Id) };
   if (it.RunTimeTicks && o.UserData.PlaybackPositionTicks) o.UserData.PlayedPercentage = (o.UserData.PlaybackPositionTicks / it.RunTimeTicks) * 100;
   if (streams) {
@@ -82,7 +94,7 @@ function dto(it, full = false) {
 
 function mediaSource(it) {
   return {
-    Id: it.Id, Name: it.Name, Container: it.container, Protocol: 'File', RunTimeTicks: it.RunTimeTicks, Size: 1.5e9, Bitrate: 8e6,
+    Id: it.Id, Name: it.Name, Container: it.container, Protocol: 'File', RunTimeTicks: it.RunTimeTicks, Size: it.file ? fs.statSync(path.join(ROOT, it.file)).size : 1.5e9, Bitrate: 8e6,
     SupportsDirectPlay: false, SupportsDirectStream: false, SupportsTranscoding: true, MediaStreams: it.streams,
     DefaultAudioStreamIndex: it.streams.find((s) => s.Type === 'Audio' && s.IsDefault)?.Index,
     DefaultSubtitleStreamIndex: it.streams.find((s) => s.Type === 'Subtitle' && s.IsDefault)?.Index,
@@ -150,7 +162,7 @@ function sendFile(req, res, file, type) {
   if (range) {
     const [a, b] = range.replace('bytes=', '').split('-');
     const start = Number(a);
-    const end = b ? Number(b) : size - 1;
+    const end = Math.min(size - 1, b ? Number(b) : size - 1);
     res.writeHead(206, { 'Content-Type': type, 'Content-Range': `bytes ${start}-${end}/${size}`, 'Accept-Ranges': 'bytes', 'Content-Length': end - start + 1 });
     fs.createReadStream(file, { start, end }).pipe(res);
   } else {
@@ -230,9 +242,15 @@ const server = http.createServer(async (req, res) => {
     if (d.SupportsDirectPlay) return send(res, 200, { MediaSources: [d], PlaySessionId: `ps-${Date.now()}` });
     return send(res, 200, { MediaSources: [d.ms], PlaySessionId: d.psid });
   }
+  if ((m = p.match(/^\/Videos\/([^/]+)\/stream\.mkv$/i)) && items[m[1]]?.file) {
+    events.push({ type: 'rawRange', id: m[1], range: req.headers.range || '' });
+    return sendFile(req, res, path.join(ROOT, items[m[1]].file), 'video/x-matroska');
+  }
   if ((m = p.match(/^\/Videos\/([^/]+)\/stream\.(\w+)$/i))) return sendFile(req, res, path.join(ROOT, 'src', `${m[1]}.mp4`), 'video/mp4');
   if ((m = p.match(/^\/videos\/([^/]+)\/master\.m3u8$/i))) {
-    const text = fs.readFileSync(path.join(ROOT, 'hls', m[1], 'main.m3u8'), 'utf8').replace(/^(seg\d+\.ts)$/gm, `$1?api_key=${TOKEN}`);
+    const f = path.join(ROOT, 'hls', m[1], 'main.m3u8');
+    if (!fs.existsSync(f)) return send(res, 404, 'no hls');
+    const text = fs.readFileSync(f, 'utf8').replace(/^(seg\d+\.ts)$/gm, `$1?api_key=${TOKEN}`);
     res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
     return res.end(text);
   }

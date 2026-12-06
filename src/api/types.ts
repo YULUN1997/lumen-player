@@ -71,6 +71,7 @@ export interface MediaSource {
   Protocol?: string;
   Container?: string;
   Size?: number;
+  IsRemote?: boolean;
   Bitrate?: number;
   RunTimeTicks?: number;
   SupportsDirectPlay?: boolean;

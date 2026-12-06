@@ -1,0 +1,587 @@
+// 在浏览器里把 MKV 转成分片 MP4 交给 MSE 播放：服务器只负责按字节范围发送原始文件，
+// 不需要转码，也不需要服务器转封装。视频/音频数据原样保留（无损）。
+
+import { ClusterReader, parseCues, parseHeader, readElementHeader, type CuePoint, type MkvFrame, type MkvInfo, type MkvTrack } from './matroska';
+import { UnsupportedCodecError, initSegment, makeTrack, mediaSegment, type Mp4Sample, type Mp4Track } from './mp4';
+
+type MSClass = typeof MediaSource;
+export function getMediaSourceClass(): MSClass | null {
+  const w = window as unknown as { ManagedMediaSource?: MSClass; MediaSource?: MSClass };
+  return w.ManagedMediaSource || w.MediaSource || null;
+}
+
+const CHUNK = 6 * 1024 * 1024;
+/** 预读的数据量上限（字节）：Safari 的 SourceBuffer 大约只有几百 MB */
+const AHEAD_BYTES = 160 * 1024 * 1024;
+const BEHIND = 20; // 秒：保留已播放部分
+
+export class RemuxError extends Error {
+  constructor(public code: string, message?: string) {
+    super(message || code);
+  }
+}
+
+export interface RemuxOptions {
+  url: string;
+  /** 文件大小（MediaSource.Size），未知时从响应头读取 */
+  size?: number;
+  /** Emby 的音频流序号（= MKV 轨道顺序） */
+  audioOrder?: number;
+  /** 码率（bit/s），用于决定预读秒数 */
+  bitrate?: number;
+  onFatal: (err: Error) => void;
+  log?: (...a: unknown[]) => void;
+}
+
+/** 预检：解析文件头，判断本机能否通过本地转封装播放 */
+export interface RemuxProbe {
+  info: MkvInfo;
+  video: MkvTrack;
+  audio?: MkvTrack;
+  videoCodec: string;
+  /** 所有音轨及其是否可在本机播放 */
+  audioTracks: { track: MkvTrack; playable: boolean }[];
+}
+
+async function fetchRange(url: string, start: number, end: number, signal?: AbortSignal): Promise<{ data: Uint8Array; total?: number }> {
+  const res = await fetch(url, { headers: { Range: `bytes=${start}-${end - 1}` }, signal });
+  if (!res.ok) throw new RemuxError('HTTP', `HTTP ${res.status}`);
+  const buf = new Uint8Array(await res.arrayBuffer());
+  let total: number | undefined;
+  const cr = res.headers.get('Content-Range');
+  if (cr) {
+    const m = /\/(\d+)/.exec(cr);
+    if (m) total = Number(m[1]);
+  }
+  if (res.status === 200) {
+    // 服务器不支持 Range：整个文件都回来了，只能截取
+    if (!total) total = buf.length;
+    return { data: buf.subarray(start, end), total };
+  }
+  return { data: buf, total };
+}
+
+function audioCodecString(t: MkvTrack): string | null {
+  const c = t.codecId;
+  if (c === 'A_EAC3') return 'ec-3';
+  if (c === 'A_AC3') return 'ac-3';
+  if (c === 'A_AAC' || c.startsWith('A_AAC/')) {
+    const aot = t.codecPrivate && t.codecPrivate.length >= 2 ? t.codecPrivate[0] >> 3 : /HE|SBR/.test(c) ? 5 : 2;
+    return `mp4a.40.${aot || 2}`;
+  }
+  return null;
+}
+
+export function audioPlayable(t: MkvTrack): boolean {
+  const MS = getMediaSourceClass();
+  const codec = audioCodecString(t);
+  return !!MS && !!codec && !t.unsupportedEncoding && MS.isTypeSupported(`audio/mp4; codecs="${codec}"`);
+}
+
+/** 读取 MKV 头部并检查本机能否播放其中的视频轨 */
+export async function probeMkv(url: string, audioOrder?: number, signal?: AbortSignal): Promise<RemuxProbe & { size?: number }> {
+  const MS = getMediaSourceClass();
+  if (!MS) throw new RemuxError('NoMSE');
+  let want = 512 * 1024;
+  let head: Uint8Array = new Uint8Array(0);
+  let size: number | undefined;
+  let info: MkvInfo | null = null;
+  for (let attempt = 0; attempt < 4 && !info; attempt++) {
+    const r = await fetchRange(url, 0, want, signal);
+    head = r.data;
+    size = r.total ?? size;
+    const p = parseHeader(head, 0);
+    if ('need' in p) want = Math.max(p.need + 64 * 1024, want * 2);
+    else info = p;
+  }
+  if (!info) throw new RemuxError('BadHeader');
+  const video = info.tracks.find((t) => t.type === 'video');
+  if (!video) throw new RemuxError('NoVideo');
+  let mp4v: Mp4Track;
+  try {
+    mp4v = makeTrack(video, 1);
+  } catch (e) {
+    throw new RemuxError('VideoCodec', e instanceof Error ? e.message : String(e));
+  }
+  if (!MS.isTypeSupported(`video/mp4; codecs="${mp4v.codec}"`)) throw new RemuxError('VideoCodec', mp4v.codec);
+  const audioTracks = info.tracks.filter((t) => t.type === 'audio').map((track) => ({ track, playable: audioPlayable(track) }));
+  let audio = audioTracks.find((a) => a.track.order === audioOrder)?.track;
+  if (audioOrder === undefined || !audio) audio = audioTracks[0]?.track;
+  return { info, video, audio, videoCodec: mp4v.codec, audioTracks, size };
+}
+
+// ---------------- 帧 → MP4 样本 ----------------
+
+/**
+ * 视频：MKV 只有显示时间（PTS），MP4 还需要解码时间（DTS）。
+ * 有 B 帧时，按解码顺序第 i 帧的 DTS = 所有 PTS 中第 i 小的值；用一个滑动窗口实时计算，延迟只有十几帧。
+ */
+const REORDER_WINDOW = 16;
+export class VideoPacker {
+  private frames: MkvFrame[] = [];
+  private pool: number[] = []; // 待分配的 PTS（升序）
+  private ready: { f: MkvFrame; dts: number }[] = [];
+  private lastDts = -Infinity;
+  private waitKey = true;
+  private seq = 1;
+  constructor(public track: Mp4Track, private frameDur: number) {}
+
+  reset() {
+    this.frames = [];
+    this.pool = [];
+    this.ready = [];
+    this.lastDts = -Infinity;
+    this.waitKey = true;
+  }
+
+  push(f: MkvFrame) {
+    if (this.waitKey && !f.keyframe) return;
+    this.waitKey = false;
+    if (f.duration && f.duration > 0) this.frameDur = f.duration;
+    this.frames.push(f);
+    let lo = 0;
+    let hi = this.pool.length;
+    while (lo < hi) {
+      const m = (lo + hi) >> 1;
+      if (this.pool[m] < f.pts) lo = m + 1;
+      else hi = m;
+    }
+    this.pool.splice(lo, 0, f.pts);
+    while (this.frames.length > REORDER_WINDOW) this.assign();
+  }
+
+  private assign() {
+    const f = this.frames.shift()!;
+    let d = this.pool.shift()!;
+    const tick = 1 / this.track.timescale;
+    if (d <= this.lastDts) d = this.lastDts + tick;
+    this.lastDts = d;
+    this.ready.push({ f, dts: d });
+  }
+
+  /** 取出已经能确定时长的样本，打成一个片段；end=true 时全部输出 */
+  segment(end = false): Uint8Array | null {
+    if (end) while (this.frames.length) this.assign();
+    const n = end ? this.ready.length : this.ready.length - 1;
+    if (n <= 0 || (!end && n < 8)) return null;
+    const ts = this.track.timescale;
+    const items = this.ready.splice(0, n);
+    const samples: Mp4Sample[] = items.map((it, i) => {
+      const next = i + 1 < items.length ? items[i + 1].dts : this.ready[0]?.dts ?? it.dts + this.frameDur;
+      return {
+        data: it.f.data,
+        duration: Math.max(1, Math.round(next * ts) - Math.round(it.dts * ts)),
+        cto: Math.round(it.f.pts * ts) - Math.round(it.dts * ts),
+        keyframe: it.f.keyframe,
+      };
+    });
+    return mediaSegment(this.track, this.seq++, Math.round(items[0].dts * ts), samples);
+  }
+}
+
+/** 音频：每批帧打成一个片段 */
+export class AudioPacker {
+  private pending: MkvFrame[] = [];
+  private seq = 1;
+  private nextTs = -1;
+  track: Mp4Track | null = null;
+  constructor(public mkv: MkvTrack, private id: number) {}
+
+  push(f: MkvFrame): { init?: Uint8Array; seg?: Uint8Array } {
+    const r: { init?: Uint8Array; seg?: Uint8Array } = {};
+    if (!this.track) {
+      this.track = makeTrack(this.mkv, this.id, f.data);
+      r.init = initSegment(this.track);
+    }
+    this.pending.push(f);
+    if (this.pending.length >= 48) r.seg = this.flush() || undefined;
+    return r;
+  }
+
+  reset() {
+    this.pending = [];
+    this.nextTs = -1;
+  }
+
+  flush(): Uint8Array | null {
+    const p = this.pending;
+    this.pending = [];
+    if (!p.length || !this.track) return null;
+    const ts = this.track.timescale;
+    const fd = this.track.frameDuration || 0.032;
+    const nominal0 = Math.round(fd * ts);
+    let base = Math.round(p[0].pts * ts);
+    // 与上一段首尾相接，避免毫秒级时间戳造成的缝隙/重叠
+    if (this.nextTs >= 0 && Math.abs(base - this.nextTs) < nominal0 / 2) base = this.nextTs;
+    // 用固定帧长构造连续时间线（MKV 时间戳只有毫秒精度，逐帧取会造成抖动）
+    let t = base;
+    const samples: Mp4Sample[] = p.map((f, i) => {
+      const nominal = Math.round(fd * ts);
+      let dur = nominal;
+      if (i + 1 < p.length) {
+        const nextPts = Math.round(p[i + 1].pts * ts);
+        // 时间戳出现明显跳变（断流/拼接）时按实际间隔
+        if (Math.abs(nextPts - (t + nominal)) > nominal) dur = Math.max(1, nextPts - t);
+      }
+      t += dur;
+      return { data: f.data, duration: dur, cto: 0, keyframe: true };
+    });
+    this.nextTs = t;
+    return mediaSegment(this.track, this.seq++, base, samples);
+  }
+}
+
+// ---------------- SourceBuffer 队列 ----------------
+
+class SbQueue {
+  private q: { data?: Uint8Array; remove?: [number, number] }[] = [];
+  private busy = false;
+  private idleWaiters: (() => void)[] = [];
+  error: Error | null = null;
+  constructor(public sb: SourceBuffer, private onError: (e: Error) => void, private makeRoom: () => boolean) {
+    sb.addEventListener('updateend', () => {
+      this.busy = false;
+      this.next();
+    });
+    sb.addEventListener('error', () => this.onError(new RemuxError('SourceBufferError')));
+  }
+  append(data: Uint8Array) {
+    this.q.push({ data });
+    this.next();
+  }
+  remove(a: number, b: number) {
+    if (b > a) {
+      this.q.push({ remove: [a, b] });
+      this.next();
+    }
+  }
+  clear() {
+    this.q = [];
+  }
+  get pending() {
+    return this.q.length + (this.busy ? 1 : 0);
+  }
+  idle(): Promise<void> {
+    if (!this.busy && !this.q.length) return Promise.resolve();
+    return new Promise((r) => this.idleWaiters.push(r));
+  }
+  private next() {
+    if (this.busy || this.sb.updating) return;
+    const item = this.q.shift();
+    if (!item) {
+      const w = this.idleWaiters;
+      this.idleWaiters = [];
+      w.forEach((f) => f());
+      return;
+    }
+    try {
+      this.busy = true;
+      if (item.data) this.sb.appendBuffer(item.data as unknown as BufferSource);
+      else if (item.remove) this.sb.remove(item.remove[0], item.remove[1]);
+    } catch (e) {
+      this.busy = false;
+      if (e instanceof DOMException && e.name === 'QuotaExceededError' && item.data) {
+        // 空间不足：腾出已播放部分后重试
+        this.q.unshift(item);
+        if (!this.makeRoom()) setTimeout(() => this.next(), 1000);
+        return;
+      }
+      this.onError(e instanceof Error ? e : new RemuxError('Append'));
+    }
+  }
+}
+
+// ---------------- 主类 ----------------
+
+export class MkvRemuxer {
+  private ms: MediaSource | null = null;
+  private objectUrl = '';
+  private vq: SbQueue | null = null;
+  private aq: SbQueue | null = null;
+  private vpack: VideoPacker | null = null;
+  private apack: AudioPacker | null = null;
+  private reader: ClusterReader | null = null;
+  private cues: CuePoint[] = [];
+  private filePos = 0;
+  private size = 0;
+  private ahead = 45; // 秒：预读
+  /** 最近读到的视频帧时间，以及上次重新定位的目标时间 */
+  private lastFed = -1;
+  private target = 0;
+  private gen = 0;
+  private abort: AbortController | null = null;
+  private pumping = false;
+  private destroyed = false;
+  private eos = false;
+  private info!: MkvInfo;
+  private probe!: RemuxProbe & { size?: number };
+  private listeners: [string, EventListener][] = [];
+  /** 当前播放的音轨（可能与请求的不同：请求的音轨本机不支持时自动换） */
+  audioTrack?: MkvTrack;
+  audioSkipped?: MkvTrack;
+
+  constructor(private video: HTMLVideoElement, private opts: RemuxOptions) {}
+
+  get videoCodecLabel() {
+    return this.vpack?.track.label || '';
+  }
+
+  async open(probe: RemuxProbe & { size?: number }, startTime: number): Promise<void> {
+    this.probe = probe;
+    this.info = probe.info;
+    this.size = this.opts.size || probe.size || 0;
+    if (!this.size) throw new RemuxError('NoSize');
+    const bitrate = this.opts.bitrate || (this.info.duration > 0 ? (this.size * 8) / this.info.duration : 0);
+    if (bitrate > 0) this.ahead = Math.max(12, Math.min(45, (AHEAD_BYTES * 8) / bitrate));
+
+    // 音轨：请求的不支持时换一个支持的；都不支持就只放视频
+    let audio = probe.audio;
+    if (audio && !audioPlayable(audio)) {
+      this.audioSkipped = audio;
+      audio = probe.audioTracks.find((a) => a.playable)?.track;
+    }
+    this.audioTrack = audio;
+
+    const MS = getMediaSourceClass()!;
+    const ms = new MS();
+    this.ms = ms;
+    const v = this.video;
+    if ('ManagedMediaSource' in window && MS === (window as unknown as { ManagedMediaSource: MSClass }).ManagedMediaSource) {
+      v.disableRemotePlayback = true;
+    }
+    this.objectUrl = URL.createObjectURL(ms);
+    await new Promise<void>((resolve, reject) => {
+      const t = setTimeout(() => reject(new RemuxError('SourceOpenTimeout')), 10000);
+      ms.addEventListener('sourceopen', () => {
+        clearTimeout(t);
+        resolve();
+      }, { once: true });
+      v.src = this.objectUrl;
+    });
+    if (this.destroyed) return;
+    if (this.info.duration > 0) ms.duration = this.info.duration;
+
+    const vt = makeTrack(probe.video, 1);
+    this.vpack = new VideoPacker(vt, probe.video.defaultDuration || 1 / 24);
+    const onErr = (e: Error) => this.fail(e);
+    this.vq = new SbQueue(ms.addSourceBuffer(`video/mp4; codecs="${vt.codec}"`), onErr, () => this.makeRoom());
+    this.vq.append(initSegment(vt));
+    if (audio) {
+      const codec = audioCodecString(audio)!;
+      this.aq = new SbQueue(ms.addSourceBuffer(`audio/mp4; codecs="${codec}"`), onErr, () => this.makeRoom());
+      this.apack = new AudioPacker(audio, 2);
+    }
+
+    // 读取 Cues（用于跳转）
+    if (this.info.cuesPosition && this.info.cuesPosition < this.size) {
+      try {
+        const head = await fetchRange(this.opts.url, this.info.cuesPosition, Math.min(this.size, this.info.cuesPosition + 16), undefined);
+        // 先读元素头拿到大小，再读整个 Cues
+        const h = readElementHeader(head.data, 0);
+        if (h && h.size > 0 && h.size < 64 * 1024 * 1024) {
+          const all = await fetchRange(this.opts.url, this.info.cuesPosition, Math.min(this.size, this.info.cuesPosition + h.headerSize + h.size));
+          this.cues = parseCues(all.data, this.info, probe.video.number);
+        }
+      } catch (e) {
+        this.opts.log?.('cues failed', e);
+      }
+    }
+
+    this.on(v, 'seeking', () => this.onSeeking());
+    this.on(v, 'timeupdate', () => this.pump());
+    this.on(v, 'waiting', () => this.pump());
+
+    this.startAt(startTime);
+    if (startTime > 0) {
+      const set = () => {
+        try {
+          v.currentTime = startTime;
+        } catch {
+          /* ignore */
+        }
+      };
+      if (v.readyState >= 1) set();
+      else v.addEventListener('loadedmetadata', set, { once: true });
+    }
+  }
+
+  private on(t: EventTarget, type: string, fn: EventListener) {
+    t.addEventListener(type, fn);
+    this.listeners.push([type, fn]);
+  }
+
+  private wanted(): Set<number> {
+    const s = new Set<number>([this.probe.video.number]);
+    if (this.audioTrack) s.add(this.audioTrack.number);
+    return s;
+  }
+
+  private cueFor(t: number): number {
+    const first = this.info.firstClusterPosition ?? this.info.segmentDataStart;
+    let pos = first;
+    for (const c of this.cues) {
+      if (c.time <= t + 0.001) pos = c.position;
+      else break;
+    }
+    return pos;
+  }
+
+  private startAt(t: number) {
+    this.gen++;
+    this.abort?.abort();
+    this.abort = null;
+    this.pumping = false;
+    this.eos = false;
+    this.filePos = this.cueFor(t);
+    this.lastFed = -1;
+    this.target = t;
+    this.reader = new ClusterReader(this.info, this.filePos, this.wanted());
+    this.vpack?.reset();
+    this.apack?.reset();
+    void this.pump();
+  }
+
+  private buffered(t: number): number {
+    // 视频和音频都已缓冲到的位置
+    const end = (sb?: SourceBuffer) => {
+      if (!sb) return Infinity;
+      const b = sb.buffered;
+      for (let i = 0; i < b.length; i++) if (b.start(i) <= t + 0.3 && b.end(i) > t) return b.end(i);
+      return t;
+    };
+    return Math.min(end(this.vq?.sb), end(this.aq?.sb));
+  }
+
+  private onSeeking() {
+    const t = this.video.currentTime;
+    if (this.buffered(t) > t + 1) return;
+    // 不在缓冲范围内：从最近的关键帧位置重新读取
+    this.vq?.clear();
+    this.aq?.clear();
+    this.startAt(t);
+  }
+
+  private makeRoom(): boolean {
+    const t = this.video.currentTime;
+    if (t - 5 <= 0) return false;
+    this.vq?.remove(0, t - 5);
+    this.aq?.remove(0, t - 5);
+    return true;
+  }
+
+  private async pump(): Promise<void> {
+    if (this.pumping || this.destroyed || this.eos || !this.ms || this.ms.readyState === 'closed') return;
+    this.pumping = true;
+    const gen = this.gen;
+    try {
+      while (!this.destroyed && gen === this.gen) {
+        const t = this.video.currentTime;
+        const be = this.buffered(t);
+        const ahead = be - t;
+        // 读取位置和播放位置脱节（例如跳到了另一段已缓冲的区域）：从缓冲末尾重新定位
+        if (ahead < this.ahead && this.lastFed >= this.target && (this.lastFed < be - 10 || this.lastFed > be + 90)) {
+          this.pumping = false;
+          this.startAt(be);
+          return;
+        }
+        if (ahead > this.ahead || (this.vq && this.vq.pending > 6)) break;
+        if (this.filePos >= this.size) {
+          await this.finish(gen);
+          break;
+        }
+        const end = Math.min(this.size, this.filePos + CHUNK);
+        this.abort = new AbortController();
+        let data: Uint8Array;
+        try {
+          data = (await fetchRange(this.opts.url, this.filePos, end, this.abort.signal)).data;
+        } catch (e) {
+          if (gen !== this.gen || this.destroyed) return;
+          throw e;
+        }
+        if (gen !== this.gen || this.destroyed) return;
+        if (!data.length) {
+          this.filePos = this.size;
+          continue;
+        }
+        this.filePos += data.length;
+        this.feed(this.reader!.push(data));
+        this.trimBehind(t);
+      }
+    } catch (e) {
+      if (gen === this.gen && !this.destroyed) this.fail(e instanceof Error ? e : new RemuxError('Pump'));
+    } finally {
+      if (gen === this.gen) this.pumping = false;
+    }
+  }
+
+  private feed(frames: MkvFrame[]) {
+    const vnum = this.probe.video.number;
+    for (const f of frames) {
+      if (f.track === vnum) {
+        this.vpack!.push(f);
+        this.lastFed = f.pts;
+      } else if (this.apack && f.track === this.apack.mkv.number) {
+        try {
+          const r = this.apack.push(f);
+          if (r.init) this.aq!.append(r.init);
+          if (r.seg) this.aq!.append(r.seg);
+        } catch (e) {
+          if (e instanceof UnsupportedCodecError) {
+            this.opts.log?.('audio init failed', e);
+            this.apack = null;
+          } else throw e;
+        }
+      }
+    }
+    const v = this.vpack?.segment();
+    if (v) this.vq!.append(v);
+    const a = this.apack?.flush();
+    if (a) this.aq!.append(a);
+  }
+
+  private trimBehind(t: number) {
+    if (t > BEHIND + 5) {
+      for (const q of [this.vq, this.aq]) {
+        if (!q) continue;
+        const b = q.sb.buffered;
+        if (b.length && b.start(0) < t - BEHIND - 5) q.remove(0, t - BEHIND);
+      }
+    }
+  }
+
+  private async finish(gen: number) {
+    const v = this.vpack?.segment(true);
+    if (v) this.vq!.append(v);
+    const a = this.apack?.flush();
+    if (a) this.aq!.append(a);
+    await Promise.all([this.vq?.idle(), this.aq?.idle()]);
+    if (gen !== this.gen || this.destroyed) return;
+    this.eos = true;
+    try {
+      if (this.ms?.readyState === 'open') this.ms.endOfStream();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private fail(e: Error) {
+    if (this.destroyed) return;
+    this.opts.log?.('remux fatal', e);
+    this.opts.onFatal(e);
+  }
+
+  destroy() {
+    this.destroyed = true;
+    this.gen++;
+    this.abort?.abort();
+    for (const [type, fn] of this.listeners) this.video.removeEventListener(type, fn);
+    this.listeners = [];
+    try {
+      if (this.ms?.readyState === 'open') this.ms.endOfStream();
+    } catch {
+      /* ignore */
+    }
+    if (this.objectUrl) URL.revokeObjectURL(this.objectUrl);
+    this.ms = null;
+  }
+}

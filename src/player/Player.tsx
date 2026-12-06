@@ -10,7 +10,7 @@ import { canElementFullscreen, enterFullscreen, exitFullscreen, fullscreenElemen
 import { trackDesc } from '../pages/Item';
 import { parseBif, releaseBif, type BifIndex } from './bif';
 import { buildDeviceProfile, detectCapabilities } from './deviceProfile';
-import { analyzeTranscodeUrl, planStream, StreamAttachment, type StreamPlan } from './engine';
+import { analyzeTranscodeUrl, isMatroska, planStream, remuxPlan, StreamAttachment, type StreamPlan } from './engine';
 import { SeekBar } from './SeekBar';
 import { activeCues, isTextSubtitle, SubtitleController, subtitleKind } from './subtitles';
 
@@ -23,6 +23,8 @@ interface StartOpts {
   sourceId?: string;
   fallbackLevel: number;
   maxBitrate: number;
+  /** 重试时是否自动播放（未指定时沿用当前播放状态） */
+  autoplay?: boolean;
 }
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
@@ -56,6 +58,7 @@ function Player({ itemId }: { itemId: string }) {
   const optsRef = useRef<StartOpts | null>(null);
   const planRef = useRef<StreamPlan | null>(null);
   const startToken = useRef(0);
+  const watchdog = useRef(0);
 
   const [item, setItem] = useState<BaseItem | null>(null);
   const [plan, setPlan] = useState<StreamPlan | null>(null);
@@ -138,6 +141,7 @@ function Player({ itemId }: { itemId: string }) {
         client.reportStopped(reportBody());
         if (p.method !== 'DirectPlay') client.stopEncoding(p.playSessionId);
       }
+      window.clearTimeout(watchdog.current);
       attachRef.current?.destroy();
       attachRef.current = null;
       if (final) subsRef.current?.clear();
@@ -176,10 +180,11 @@ function Player({ itemId }: { itemId: string }) {
   const start = useCallback(
     async (o: StartOpts, it: BaseItem) => {
       const token = ++startToken.current;
-      const video = videoRef.current!;
-      const wasPlaying = planRef.current ? !video.paused : true;
+      const video = videoRef.current;
+      if (!video) return;
+      const wasPlaying = o.autoplay ?? (planRef.current ? !video.paused : true);
       stopSession(false);
-      optsRef.current = o;
+      optsRef.current = { ...o, autoplay: undefined };
       setStatus('loading');
       setWaiting(true);
       setErrorMsg('');
@@ -190,6 +195,8 @@ function Player({ itemId }: { itemId: string }) {
       const defaultAudio = srcInfo?.DefaultAudioStreamIndex ?? srcInfo?.MediaStreams.find((m) => m.Type === 'Audio')?.Index;
       // 浏览器无法在直接播放的文件里切换音轨：非默认音轨时改走转封装
       const nonDefaultAudio = o.audioIdx !== undefined && defaultAudio !== undefined && o.audioIdx !== defaultAudio;
+      // MKV：优先在浏览器里转封装（不依赖服务器转码，可自由选择音轨）
+      const wantRemux = settings.localRemux && o.fallbackLevel === 0 && !burnIn && isMatroska(srcInfo?.Container);
 
       try {
         const profile = buildDeviceProfile({ settings: { ...settings, maxBitrate: o.maxBitrate }, fallbackLevel: o.fallbackLevel });
@@ -198,11 +205,13 @@ function Player({ itemId }: { itemId: string }) {
           audioStreamIndex: o.audioIdx,
           subtitleStreamIndex: burnIn ? o.subIdx : undefined,
           maxBitrate: o.maxBitrate || undefined,
-          enableDirectPlay: nonDefaultAudio || burnIn || o.fallbackLevel >= 2 ? false : undefined,
+          enableDirectPlay: !wantRemux && (nonDefaultAudio || burnIn || o.fallbackLevel >= 2) ? false : undefined,
         });
         if (token !== startToken.current) return;
-        if (info.ErrorCode) throw new Error(info.ErrorCode);
-        const p = planStream(client, itemId, info, o.sourceId);
+        if (info.ErrorCode && !wantRemux) throw new Error(info.ErrorCode);
+        const rp = wantRemux ? remuxPlan(client, itemId, info, o.sourceId) : null;
+        if (rp) rp.audioOrder = o.audioIdx ?? rp.mediaSource.DefaultAudioStreamIndex ?? defaultAudio;
+        const p = rp || planStream(client, itemId, info, o.sourceId);
         planRef.current = p;
         setPlan(p);
         if (o.audioIdx === undefined) {
@@ -215,6 +224,21 @@ function Player({ itemId }: { itemId: string }) {
         attachRef.current = att;
         await att.attach(p, o.startSec);
         if (token !== startToken.current) return;
+        const ra = att.remuxAudio;
+        if (ra) {
+          if (ra.playing !== undefined && ra.playing !== optsRef.current?.audioIdx) {
+            optsRef.current = { ...(optsRef.current as StartOpts), audioIdx: ra.playing };
+            setAudioIdx(ra.playing);
+          }
+          if (ra.skippedCodec) {
+            toast(ra.playing !== undefined ? t('audioSwitched', ra.skippedCodec, ra.playingCodec || '') : t('audioUnsupported', ra.skippedCodec));
+          }
+        }
+        // 启动看门狗：长时间没有任何画面时，按失败处理（自动降级或报错），不再无限转圈
+        window.clearTimeout(watchdog.current);
+        watchdog.current = window.setTimeout(() => {
+          if (token === startToken.current && video.readyState < 2 && !video.error) handleFatal(t('startupTimeout'));
+        }, 25_000);
         video.playbackRate = rate;
         applySubtitle(p, o.subIdx);
         client.reportPlaying(reportBody());
@@ -232,7 +256,7 @@ function Player({ itemId }: { itemId: string }) {
         const msg = (e as Error)?.message || '';
         if (o.fallbackLevel < 2 && !/NotAllowed|unauthorized/.test(msg)) {
           toast(t('retryingCompat'));
-          start({ ...o, fallbackLevel: o.fallbackLevel + 1 }, it);
+          start({ ...o, fallbackLevel: o.fallbackLevel + 1, autoplay: wasPlaying }, it);
           return;
         }
         setErrorMsg(msg);
@@ -254,11 +278,11 @@ function Player({ itemId }: { itemId: string }) {
       const o = optsRef.current;
       const it = itemRef.current;
       const v = videoRef.current;
-      if (!o || !it) return;
+      if (!o || !it || !v) return;
       const pos = v && v.currentTime > 1 ? v.currentTime : o.startSec;
       if (o.fallbackLevel < 2) {
         toast(t('retryingCompat'));
-        startRef.current({ ...o, startSec: pos, fallbackLevel: o.fallbackLevel + 1 }, it);
+        startRef.current({ ...o, startSec: pos, fallbackLevel: o.fallbackLevel + 1, autoplay: v ? !v.paused || v.currentTime < 0.5 : true }, it);
       } else {
         setErrorMsg(reason);
         setStatus('error');
@@ -318,6 +342,7 @@ function Player({ itemId }: { itemId: string }) {
     window.addEventListener('pagehide', onHide);
     return () => {
       alive = false;
+      startToken.current++; // 作废正在进行的启动/重试
       window.removeEventListener('pagehide', onHide);
       stopSession(true);
       if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
@@ -754,7 +779,9 @@ function Player({ itemId }: { itemId: string }) {
   const title = item?.Type === 'Episode' ? item.SeriesName || item.Name : item?.Name || '';
   const subtitle = item?.Type === 'Episode' ? [episodeCode(item), item.Name].filter(Boolean).join(' · ') : item?.ProductionYear ? String(item.ProductionYear) : '';
   const methodLabel = plan
-    ? plan.method === 'DirectPlay'
+    ? plan.remux
+      ? t('localRemuxLabel')
+      : plan.method === 'DirectPlay'
       ? t('directPlay')
       : plan.method === 'DirectStream'
         ? t('directStream') + (plan.audioTranscoded ? ` + ${t('audio')} ${t('transcode')}` : '')
@@ -982,7 +1009,7 @@ function Player({ itemId }: { itemId: string }) {
             return a ? streamLabel(a) : '';
           })()} />
           <InfoRow k={t('bitrate')} v={formatBitrate(ms?.Bitrate)} />
-          <InfoRow k="Engine" v={plan.isHls ? (caps.useNativeHls ? 'Native HLS' : 'hls.js') : 'Progressive'} />
+          <InfoRow k="Engine" v={plan.remux ? 'MSE remux (MKV → fMP4)' : plan.isHls ? (caps.useNativeHls ? 'Native HLS' : 'hls.js') : 'Progressive'} />
           {plan.method !== 'DirectPlay' && <InfoRow k="Reasons" v={analyzeTranscodeUrl(plan.url).reasons.join(', ')} />}
           {videoRef.current && videoRef.current.videoWidth > 0 && (
             <InfoRow k={t('resolution')} v={`${videoRef.current.videoWidth}×${videoRef.current.videoHeight}`} />

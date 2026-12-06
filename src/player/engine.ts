@@ -16,6 +16,29 @@ export interface StreamPlan {
   playSessionId: string;
   /** 视频直通但音频被转码（例如 DTS/TrueHD → AAC） */
   audioTranscoded?: boolean;
+  /** 在浏览器里把 MKV 转封装为 MP4（MSE） */
+  remux?: boolean;
+  /** 本地转封装时要播放的音轨（Emby 流序号） */
+  audioOrder?: number;
+}
+
+export function isMatroska(container?: string) {
+  const c = (container || '').split(',').map((x) => x.trim().toLowerCase());
+  return c.includes('mkv') || c.includes('matroska');
+}
+
+/** 本地转封装：直接请求原始 MKV 文件（按字节范围），由浏览器转封装 */
+export function remuxPlan(client: EmbyClient, itemId: string, info: PlaybackInfoResponse, preferredSourceId?: string): StreamPlan | null {
+  const ms = info.MediaSources.find((m) => m.Id === preferredSourceId) || info.MediaSources[0];
+  if (!ms || !isMatroska(ms.Container) || ms.Protocol === 'Http' || ms.IsRemote) return null;
+  const url = client.url(`/Videos/${itemId}/stream.mkv`, {
+    Static: true,
+    MediaSourceId: ms.Id,
+    PlaySessionId: info.PlaySessionId,
+    DeviceId: client.deviceId,
+    api_key: client.accessToken,
+  });
+  return { url, isHls: false, method: 'DirectPlay', mediaSource: ms, playSessionId: info.PlaySessionId, remux: true };
 }
 
 /**
@@ -90,8 +113,25 @@ function loadHls(): Promise<HlsCtor> {
   return hlsModule;
 }
 
+type RemuxModule = typeof import('./mkv/remux');
+let remuxModule: Promise<RemuxModule> | null = null;
+function loadRemux(): Promise<RemuxModule> {
+  if (!remuxModule) remuxModule = import('./mkv/remux');
+  return remuxModule;
+}
+
+export interface RemuxAudioResult {
+  /** 实际播放的音轨顺序号（= Emby 流序号）；undefined 表示没有可播放的音轨 */
+  playing?: number;
+  playingCodec?: string;
+  /** 请求的音轨本机不支持时，它的编码 */
+  skippedCodec?: string;
+}
+
 export class StreamAttachment {
   private hls: HlsType | null = null;
+  private remuxer: import('./mkv/remux').MkvRemuxer | null = null;
+  remuxAudio: RemuxAudioResult | null = null;
   private Hls: HlsCtor | null = null;
   private destroyed = false;
   private networkRetries = 0;
@@ -114,6 +154,31 @@ export class StreamAttachment {
         }
       }
     };
+
+    if (plan.remux) {
+      const m = await loadRemux();
+      if (this.destroyed) return;
+      const audioOrder = plan.audioOrder;
+      const probe = await m.probeMkv(plan.url, audioOrder);
+      if (this.destroyed) return;
+      const r = new m.MkvRemuxer(v, {
+        url: plan.url,
+        size: plan.mediaSource.Size || probe.size,
+        audioOrder,
+        bitrate: plan.mediaSource.Bitrate,
+        onFatal: (e) => this.onFatal(`Remux:${e.message}`),
+        log: (...a) => console.warn('[remux]', ...a),
+      });
+      this.remuxer = r;
+      await r.open(probe, startTime);
+      const codecName = (id?: string) => (id || '').replace(/^A_/, '').replace('EAC3', 'EAC3').split('/')[0];
+      this.remuxAudio = {
+        playing: r.audioTrack?.order,
+        playingCodec: codecName(r.audioTrack?.codecId),
+        skippedCodec: r.audioSkipped ? codecName(r.audioSkipped.codecId) : undefined,
+      };
+      return;
+    }
 
     if (plan.isHls && !caps.useNativeHls) {
       const Hls = await loadHls();
@@ -178,6 +243,10 @@ export class StreamAttachment {
 
   destroy() {
     this.destroyed = true;
+    if (this.remuxer) {
+      this.remuxer.destroy();
+      this.remuxer = null;
+    }
     if (this.hls) {
       this.hls.destroy();
       this.hls = null;

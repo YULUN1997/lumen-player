@@ -25,6 +25,8 @@ export interface Settings {
   allowHevc: boolean;
   /** 允许 AC3/EAC3 直通 */
   allowDolbyAudio: boolean;
+  /** 在浏览器里把 MKV 转封装为 MP4 播放（不需要服务器转码） */
+  localRemux: boolean;
   /** 界面语言 */
   language: 'auto' | 'zh' | 'en';
   /** 快进/快退秒数 */
@@ -44,6 +46,7 @@ export const defaultSettings: Settings = {
   showSkipIntro: true,
   allowHevc: true,
   allowDolbyAudio: true,
+  localRemux: true,
   language: 'auto',
   seekStep: 10,
 };

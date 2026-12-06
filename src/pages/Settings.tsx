@@ -86,6 +86,12 @@ export default function SettingsPage() {
           onChange={(v) => updateSettings({ allowDolbyAudio: v })}
           disabled={!caps.ac3 && !caps.eac3}
         />
+        <Toggle
+          label={t('localRemux')}
+          desc={t('localRemuxDesc')}
+          value={settings.localRemux}
+          onChange={(v) => updateSettings({ localRemux: v })}
+        />
       </Group>
 
       <Group title={t('subtitleAppearance')}>

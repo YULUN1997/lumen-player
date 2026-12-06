@@ -77,3 +77,11 @@ fs.writeFileSync(process.argv[2],Buffer.concat([head,idx,...imgs]));
 ' "$OUT/bif-tmp" "$OUT/m1.bif"
 rm -rf "$OUT/bif-tmp"
 echo "done: $(du -sh $OUT | cut -f1)"
+
+# 原始 MKV（用于测试浏览器本地转封装）
+mkdir -p "$OUT/mkv"
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1280x720:rate=24 -f lavfi -i sine=frequency=440:sample_rate=48000 -f lavfi -i sine=frequency=660:sample_rate=48000 -t 60 \
+  -map 0:v -map 1:a -map 2:a -c:v libx265 -preset ultrafast -x265-params "bframes=4:keyint=48:log-level=error" -pix_fmt yuv420p10le \
+  -c:a:0 eac3 -b:a:0 384k -ac:a:0 6 -c:a:1 aac -b:a:1 128k -ac:a:1 2 "$OUT/mkv/hevc_eac3.mkv"
+ffmpeg -hide_banner -loglevel error -y -f lavfi -i testsrc2=size=1280x720:rate=30000/1001 -f lavfi -i sine=frequency=330:sample_rate=48000 -t 60 \
+  -map 0:v -map 1:a -map 1:a -c:v libx264 -preset veryfast -bf 3 -g 60 -c:a:0 ac3 -b:a:0 448k -ac:a:0 6 -c:a:1 aac -ac:a:1 2 "$OUT/mkv/h264_ac3.mkv"
