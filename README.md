@@ -108,6 +108,22 @@ window.LUMEN_CONFIG = {
 - **iPad / iPhone**：用 Safari 打开，点“分享”，选“添加到主屏幕”
 - **Mac**：Safari 选“文件 → 添加到程序坞”，或点 Chrome 地址栏里的安装图标
 
+## 在 iPhone / iPad 上使用
+
+iPhone / iPad 不能像 Mac 那样直接打开本地的 `lumen.html`：从“文件”App、微信、邮件等打开的网页文件只是预览，系统不允许它联网，会一直提示连不上服务器。需要把它放到网页服务器上，再用 Safari 打开网址。最简单的是放进 **Emby 自带的网页目录**：
+
+1. 在 Emby 服务器上找到 `dashboard-ui` 文件夹（里面有 `index.html`、`modules` 等），把 `lumen.html` 复制进去。常见位置：
+   - Windows：`%AppData%\Emby-Server\system\dashboard-ui`
+   - Linux（deb / rpm）：`/opt/emby-server/system/dashboard-ui`
+   - 群晖：`/var/packages/EmbyServer/target/system/dashboard-ui`
+   - Docker：容器内的 `/app/emby/system/dashboard-ui`
+   
+   不同版本位置可能不同，以实际找到的 `dashboard-ui` 为准。
+2. 在 iPhone 的 Safari 里打开 `http://服务器IP:8096/web/lumen.html`，服务器地址会自动填好。
+3. 点分享 →“添加到主屏幕”，之后就像 App 一样使用。
+
+Emby 升级时可能会清空这个目录，升级后重新复制一次即可。也可以用上面的 Docker / 静态托管方式部署。注意：如果网页是 `https://` 地址（例如 GitHub Pages），Emby 也必须是 `https://`，否则浏览器会拦截。
+
 ## 平台说明
 
 | | iPhone | iPad | Mac Safari | Mac Chrome |

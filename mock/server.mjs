@@ -219,6 +219,14 @@ const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
   const q = Object.fromEntries(u.searchParams);
   let p = u.pathname.replace(/^\/emby/i, '');
+  // 模拟把 lumen.html 放进 Emby 的 dashboard-ui 目录
+  if (p === '/web/lumen.html') {
+    const f = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'dist-single', 'lumen.html');
+    if (fs.existsSync(f)) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return fs.createReadStream(f).pipe(res);
+    }
+  }
   let body = null;
   if (req.method === 'POST') {
     const chunks = [];

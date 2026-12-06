@@ -7,6 +7,10 @@ import { Icon } from '../components/Icon';
 import { useApp } from '../lib/context';
 import { t } from '../lib/i18n';
 import { storage } from '../lib/storage';
+import { isIOS } from '../lib/platform';
+
+/** iPhone / iPad 从“文件”App、微信等打开的本地 HTML 只是预览，系统不允许联网 */
+const iosLocalFile = isIOS && typeof location !== 'undefined' && !/^https?:$/.test(location.protocol);
 
 type Step = 'server' | 'users' | 'password';
 
@@ -49,7 +53,7 @@ export default function Login() {
           'not-emby': t('probeNotEmby'),
         };
         const lines = err.attempts.map((a) => `${a.url} → ${why[a.reason] || a.reason}`);
-        setError(`${msg}\n${lines.join('\n')}\n${t('probePage')}: ${location.protocol.replace(':', '')}`);
+        setError(`${msg}\n${lines.join('\n')}\n${t('probePage')}: ${location.protocol.replace(':', '')}${iosLocalFile ? `\n\n${t('iosLocalFile')}` : ''}`);
       } else setError(msg);
     } finally {
       setBusy(false);
@@ -100,6 +104,8 @@ export default function Login() {
           <h1>Lumen</h1>
           <p>{t('appTagline')}</p>
         </div>
+
+        {step === 'server' && iosLocalFile && <div className="form-error">{t('iosLocalFile')}</div>}
 
         {step === 'server' && (
           <form onSubmit={connect} className="form" noValidate>
@@ -236,5 +242,7 @@ export default function Login() {
 function defaultAddress(): string {
   const cfg = (window as unknown as { LUMEN_CONFIG?: { defaultServer?: string } }).LUMEN_CONFIG;
   if (cfg?.defaultServer) return cfg.defaultServer === 'same-origin' ? location.origin : cfg.defaultServer;
+  // 放在 Emby 自带的网页目录里（http://服务器:8096/web/lumen.html）时，服务器就是当前网址
+  if (/^https?:$/.test(location.protocol) && /\/web\//i.test(location.pathname)) return location.origin;
   return '';
 }
