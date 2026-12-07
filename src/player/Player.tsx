@@ -16,6 +16,7 @@ import { SeekBar } from './SeekBar';
 import { activeCues, isTextSubtitle, SubtitleController, subtitleKind } from './subtitles';
 import { PgsRenderer } from './pgs';
 import { embeddedCodecSupported } from './mkv/subs';
+import { mseSummary } from './mkv/remux';
 
 type SheetKind = null | 'audio' | 'sub' | 'settings' | 'speed' | 'quality';
 
@@ -65,7 +66,17 @@ export default function PlayerRoute() {
 
 function Player({ itemId }: { itemId: string }) {
   const client = useClient();
-  const { settings, toast } = useApp();
+  const { settings, toast: appToast } = useApp();
+  // 最近的提示保留在播放信息面板里，方便事后查看（提示条一闪而过时没看清）
+  const notices = useRef<string[]>([]);
+  const toast = useCallback(
+    (msg: string) => {
+      const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      notices.current = [...notices.current, `${time}  ${msg}`].slice(-6);
+      appToast(msg);
+    },
+    [appToast],
+  );
   const navigate = useNavigate();
   const [params] = useSearchParams();
 
@@ -1132,6 +1143,8 @@ function Player({ itemId }: { itemId: string }) {
           {videoRef.current && videoRef.current.videoWidth > 0 && (
             <InfoRow k={t('resolution')} v={`${videoRef.current.videoWidth}×${videoRef.current.videoHeight}`} />
           )}
+          <InfoRow k={t('deviceSupport')} v={mseSummary()} />
+          {notices.current.length > 0 && <InfoRow k={t('recentNotices')} v={notices.current.join('\n')} />}
         </div>
       )}
 
